@@ -64,6 +64,37 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
+async function checkDurableRateLimit(request, env, bucketPrefix, windowMs, max, message, corsHeaders) {
+  const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+  const key = `${bucketPrefix}:${ip}`;
+  const now = Date.now();
+  try {
+    const existing = await env.DB.prepare(
+      `SELECT window_start, count FROM rate_limits WHERE bucket_key = ?`
+    ).bind(key).first();
+
+    if (!existing || now - existing.window_start > windowMs) {
+      await env.DB.prepare(
+        `INSERT INTO rate_limits (bucket_key, window_start, count) VALUES (?, ?, 1)
+         ON CONFLICT(bucket_key) DO UPDATE SET window_start = excluded.window_start, count = 1`
+      ).bind(key, now).run();
+      return null;
+    }
+
+    const nextCount = existing.count + 1;
+    await env.DB.prepare(
+      `UPDATE rate_limits SET count = ? WHERE bucket_key = ?`
+    ).bind(nextCount, key).run();
+
+    if (nextCount > max) {
+      return jsonResponse({ success: false, message }, 429, corsHeaders);
+    }
+    return null;
+  } catch {
+    return checkRateLimit(request, bucketPrefix, windowMs, max, message, corsHeaders);
+  }
+}
+
 function checkRateLimit(request, bucketPrefix, windowMs, max, message, corsHeaders) {
   const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
   const key = `${bucketPrefix}:${ip}`;
@@ -747,7 +778,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/auth/register
     if (path === '/api/auth/register' && method === 'POST') {
-      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
+      const limited = await checkDurableRateLimit(request, env, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
 
       const body = await readJsonBody(request);
@@ -788,7 +819,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/auth/login
     if (path === '/api/auth/login' && method === 'POST') {
-      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
+      const limited = await checkDurableRateLimit(request, env, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
 
       const body = await readJsonBody(request);
@@ -836,7 +867,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/auth/google (Verifies Firebase ID Token cryptographically)
     if (path === '/api/auth/google' && method === 'POST') {
-      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
+      const limited = await checkDurableRateLimit(request, env, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
 
       const body = await readJsonBody(request);
@@ -923,7 +954,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/credentials/test (Authenticated + SSRF protected)
     if (path === '/api/credentials/test' && method === 'POST') {
-      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many verification attempts. Please wait 5 minutes before trying again.', corsHeaders);
+      const limited = await checkDurableRateLimit(request, env, 'auth', 300000, 12, 'Too many verification attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
 
       const { userId } = await getAuthenticatedUser(request, env);
@@ -1256,7 +1287,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/ai/generate-template
     if (path === '/api/ai/generate-template' && method === 'POST') {
-      const limited = checkRateLimit(request, 'ai', 60000, 15, 'AI generation rate limit reached. Please wait a minute.', corsHeaders);
+      const limited = await checkDurableRateLimit(request, env, 'ai', 60000, 15, 'AI generation rate limit reached. Please wait a minute.', corsHeaders);
       if (limited) return limited;
 
       const { userId } = await getAuthenticatedUser(request, env);
