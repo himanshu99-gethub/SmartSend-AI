@@ -2786,10 +2786,17 @@ Would you be open to a brief conversation this week?</textarea>
         }
       }
 
-      // Update Firebase / Firestore Database indicators
+      // Update Database status indicators (Cloudflare D1 or Cloud Firestore)
       const dbBadge = document.getElementById('topbarDbBadge');
       const authDbStatus = document.getElementById('authFirebaseStatus');
-      if (data.isFirestoreConnected) {
+      if (data.database === 'cloudflare-d1' && data.isD1Connected) {
+        if (dbBadge) {
+          dbBadge.textContent = '● Cloudflare D1 Connected';
+          dbBadge.style.color = 'var(--success)';
+          dbBadge.style.borderColor = 'rgba(46, 125, 78, 0.4)';
+        }
+        if (authDbStatus) authDbStatus.textContent = 'Cloudflare D1: Active & Synced';
+      } else if (data.isFirestoreConnected) {
         if (dbBadge) {
           dbBadge.textContent = '● Cloud Firestore Synced';
           dbBadge.style.color = 'var(--success)';
@@ -3182,7 +3189,7 @@ Would you be open to a brief conversation this week?</textarea>
 
     activePollInterval = setInterval(async () => {
       try {
-        const { data } = await apiFetch(`/api/campaigns/${campaignId}`);
+        const { data } = await apiFetch(`/api/campaigns/${campaignId}`, { headers: getAuthHeaders() });
         if (data.success && data.campaign) {
           updateLiveProgressUI(data.campaign, data.logs || []);
         }
@@ -3236,7 +3243,7 @@ Would you be open to a brief conversation this week?</textarea>
 
   async function pauseActiveCampaign() {
     if (!activeCampaignId) return;
-    await apiFetch(`/api/campaigns/${activeCampaignId}/pause`, { method: 'POST' });
+    await apiFetch(`/api/campaigns/${activeCampaignId}/pause`, { method: 'POST', headers: getAuthHeaders() });
     document.getElementById('btnPauseLive').style.display = 'none';
     document.getElementById('btnResumeLive').style.display = 'inline-flex';
     showToast('Campaign paused.');
@@ -3244,7 +3251,7 @@ Would you be open to a brief conversation this week?</textarea>
 
   async function resumeActiveCampaign() {
     if (!activeCampaignId) return;
-    await apiFetch(`/api/campaigns/${activeCampaignId}/resume`, { method: 'POST' });
+    await apiFetch(`/api/campaigns/${activeCampaignId}/resume`, { method: 'POST', headers: getAuthHeaders() });
     document.getElementById('btnPauseLive').style.display = 'inline-flex';
     document.getElementById('btnResumeLive').style.display = 'none';
     showToast('Campaign resumed.');
@@ -3253,7 +3260,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function cancelActiveCampaign() {
     if (!activeCampaignId) return;
     if (confirm('Are you sure you want to cancel the remainder of this campaign?')) {
-      await apiFetch(`/api/campaigns/${activeCampaignId}/cancel`, { method: 'POST' });
+      await apiFetch(`/api/campaigns/${activeCampaignId}/cancel`, { method: 'POST', headers: getAuthHeaders() });
       showToast('Campaign cancelled.');
     }
   }

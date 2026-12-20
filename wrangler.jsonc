@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "smartsend-ai",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-20",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "smartsend-db",
+      "database_id": "c1835ad0-7ff7-4dd0-bd07-0caf1be487f4"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "ATTACHMENTS_KV",
+      "id": "97714093de974d60b5abca3ee497b48d"
+    }
+  ],
+  "vars": {
+    "OPENROUTER_MODEL": "google/gemini-2.0-flash-001",
+    "FIREBASE_PROJECT_ID": "send-mail-f73f9"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

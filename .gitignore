@@ -18,6 +18,10 @@ data/db.json
 *.log
 npm-debug.log*
 
+# Cloudflare Wrangler local state & build output
+.wrangler/
+dist/
+
 # System
 .DS_Store
 Thumbs.db
