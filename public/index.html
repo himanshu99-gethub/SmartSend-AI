@@ -2237,6 +2237,11 @@ Would you be open to a brief conversation this week?</textarea>
             photoURL: user.photoURL || null
           };
           saveUserSession(currentUser);
+          apiFetch('/api/auth/google', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: user.email, displayName: currentUser.displayName, googleUid: user.uid })
+          }).catch(() => {});
         }
       });
     }
@@ -2265,6 +2270,51 @@ Would you be open to a brief conversation this week?</textarea>
       headers['x-user-email'] = currentUser.email || '';
     }
     return headers;
+  }
+
+  // API Base & Safe JSON Fetch Helper (handles Live Server / file:// / non-JSON error pages)
+  let API_BASE = window.location.protocol === 'file:' ? 'http://localhost:3000' : '';
+
+  function apiUrl(endpoint) {
+    return `${API_BASE}${endpoint}`;
+  }
+
+  async function apiFetch(endpoint, options = {}) {
+    let res;
+    try {
+      res = await fetch(apiUrl(endpoint), options);
+    } catch (netErr) {
+      if (API_BASE === '') {
+        try {
+          res = await fetch(`http://localhost:3000${endpoint}`, options);
+          API_BASE = 'http://localhost:3000';
+        } catch (fallbackErr) {
+          throw new Error('Cannot reach backend server. Ensure "node server.js" is running on port 3000.');
+        }
+      } else {
+        throw new Error('Cannot reach backend server. Ensure "node server.js" is running on port 3000.');
+      }
+    }
+
+    let contentType = res.headers.get('content-type') || '';
+    // If served via static server (e.g., Live Server :5500), /api/* returns HTML 404/405 -> retry Express on :3000
+    if (API_BASE === '' && !contentType.includes('application/json') && (res.status === 404 || res.status === 405)) {
+      try {
+        const fallbackRes = await fetch(`http://localhost:3000${endpoint}`, options);
+        res = fallbackRes;
+        contentType = res.headers.get('content-type') || '';
+        API_BASE = 'http://localhost:3000';
+      } catch (fallbackErr) {
+        throw new Error('Backend API not found on this port. Start "node server.js" and open http://localhost:3000.');
+      }
+    }
+
+    if (!contentType.includes('application/json')) {
+      throw new Error(`Unexpected server response (HTTP ${res.status}). Ensure "node server.js" is running.`);
+    }
+
+    const data = await res.json();
+    return { res, data };
   }
 
   function toggleMobileSidebar() {
@@ -2375,12 +2425,11 @@ Would you be open to a brief conversation this week?</textarea>
     const payload = currentAuthTab === 'signup' ? { email, password, displayName } : { email, password };
 
     try {
-      const res = await fetch(endpoint, {
+      const { data } = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
       if (data.success && data.user) {
         saveUserSession(data.user);
         closeAuthModal();
@@ -2421,7 +2470,7 @@ Would you be open to a brief conversation this week?</textarea>
           closeAuthModal();
           showToast(`Signed in with Google: ${user.displayName}`);
 
-          fetch('/api/auth/google', {
+          apiFetch('/api/auth/google', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email: user.email, displayName: user.displayName, googleUid: user.uid })
@@ -2437,7 +2486,7 @@ Would you be open to a brief conversation this week?</textarea>
     if (!userEmail) return;
 
     try {
-      const res = await fetch('/api/auth/google', {
+      const { data } = await apiFetch('/api/auth/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2446,7 +2495,6 @@ Would you be open to a brief conversation this week?</textarea>
           googleUid: 'g_' + Math.random().toString(36).substring(2, 9)
         })
       });
-      const data = await res.json();
       if (data.success && data.user) {
         saveUserSession(data.user);
         closeAuthModal();
@@ -2499,11 +2547,10 @@ Would you be open to a brief conversation this week?</textarea>
     if (!confirmed) return;
 
     try {
-      const res = await fetch('/api/auth/account', {
+      const { data } = await apiFetch('/api/auth/account', {
         method: 'DELETE',
         headers: getAuthHeaders()
       });
-      const data = await res.json();
       if (data.success) {
         showToast('Your account and all personal data have been permanently wiped.');
         signOutUser();
@@ -2609,8 +2656,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function loadCredentials() {
     if (!currentUser) return;
     try {
-      const res = await fetch('/api/credentials', { headers: getAuthHeaders() });
-      const data = await res.json();
+      const { data } = await apiFetch('/api/credentials', { headers: getAuthHeaders() });
       if (data.success && data.credentials && data.credentials.length > 0) {
         connectedCredentials = data.credentials[0];
         document.getElementById('smtpSenderEmail').value = connectedCredentials.senderEmail;
@@ -2653,19 +2699,18 @@ Would you be open to a brief conversation this week?</textarea>
     btn.textContent = 'Verifying connection...';
 
     try {
-      const res = await fetch('/api/credentials/test', {
+      const { data } = await apiFetch('/api/credentials/test', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ senderEmail, appPassword, smtpHost, smtpPort })
       });
-      const data = await res.json();
       if (data.success) {
         showToast(data.message);
       } else {
         showToast(data.message || 'Verification failed. Check App Password.', true);
       }
     } catch (err) {
-      showToast('Network error during verification.', true);
+      showToast(err.message || 'Network error during verification.', true);
     } finally {
       btn.disabled = false;
       btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg> Test Connection`;
@@ -2674,23 +2719,29 @@ Would you be open to a brief conversation this week?</textarea>
 
   async function handleSaveCredentials(e) {
     e.preventDefault();
-    const senderEmail = document.getElementById('smtpSenderEmail').value;
+    if (!currentUser || !currentUser.uid) {
+      showToast('Please sign in before saving SMTP credentials.', true);
+      openAuthModal('signin');
+      return;
+    }
+
+    const senderEmail = document.getElementById('smtpSenderEmail').value.trim();
     const appPassword = document.getElementById('smtpAppPassword').value;
-    const smtpHost = document.getElementById('smtpHost').value;
+    const smtpHost = document.getElementById('smtpHost').value.trim();
     const smtpPort = document.getElementById('smtpPort').value;
-    const mode = document.querySelector('input[name="credMode"]:checked').value;
+    const modeEl = document.querySelector('input[name="credMode"]:checked');
+    const mode = modeEl ? modeEl.value : 'saved';
 
     const btn = document.getElementById('btnSaveSmtp');
     btn.disabled = true;
     btn.textContent = 'Saving...';
 
     try {
-      const res = await fetch('/api/credentials', {
+      const { data } = await apiFetch('/api/credentials', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ senderEmail, appPassword, smtpHost, smtpPort, mode })
       });
-      const data = await res.json();
       if (data.success) {
         showToast('Credentials verified and saved successfully for your account!');
         loadCredentials();
@@ -2698,7 +2749,8 @@ Would you be open to a brief conversation this week?</textarea>
         showToast(data.message || 'Failed to save credentials.', true);
       }
     } catch (err) {
-      showToast('Error saving credentials.', true);
+      console.error('Save credentials error:', err);
+      showToast(err.message || 'Error saving credentials.', true);
     } finally {
       btn.disabled = false;
       btn.textContent = 'Save & Verify';
@@ -2719,8 +2771,7 @@ Would you be open to a brief conversation this week?</textarea>
   // ==========================================
   async function checkOpenRouterConfig() {
     try {
-      const res = await fetch('/api/config');
-      const data = await res.json();
+      const { data } = await apiFetch('/api/config');
       const badge = document.getElementById('openRouterStatusBadge');
       if (badge) {
         if (data.hasOpenRouterKey) {
@@ -2754,6 +2805,14 @@ Would you be open to a brief conversation this week?</textarea>
       }
     } catch (err) {
       console.error('Config fetch error:', err);
+      const dbBadge = document.getElementById('topbarDbBadge');
+      const authDbStatus = document.getElementById('authFirebaseStatus');
+      if (dbBadge) {
+        dbBadge.textContent = '● Backend Offline';
+        dbBadge.style.color = 'var(--danger)';
+        dbBadge.style.borderColor = 'var(--danger-border)';
+      }
+      if (authDbStatus) authDbStatus.textContent = 'Backend Server Offline (Start node server.js)';
     }
   }
 
@@ -2773,7 +2832,7 @@ Would you be open to a brief conversation this week?</textarea>
     const headers = uploadedData ? uploadedData.headers : ['Name', 'Company', 'Email'];
 
     try {
-      const res = await fetch('/api/ai/generate-template', {
+      const { data } = await apiFetch('/api/ai/generate-template', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
@@ -2783,8 +2842,6 @@ Would you be open to a brief conversation this week?</textarea>
           model
         })
       });
-
-      const data = await res.json();
       if (data.success) {
         const subjectEl = document.getElementById('subjectTemplateInput');
         const bodyEl = document.getElementById('promptTextarea');
@@ -2833,12 +2890,11 @@ Would you be open to a brief conversation this week?</textarea>
     showToast(`Uploading attachment: ${file.name}...`);
 
     try {
-      const res = await fetch('/api/uploads/attachment', {
+      const { data } = await apiFetch('/api/uploads/attachment', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: formData
       });
-      const data = await res.json();
 
       if (data.success && data.attachment) {
         currentAttachment = data.attachment;
@@ -2901,12 +2957,11 @@ Would you be open to a brief conversation this week?</textarea>
     showToast('Parsing contact file...');
 
     try {
-      const res = await fetch('/api/uploads/parse', {
+      const { data } = await apiFetch('/api/uploads/parse', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: formData
       });
-      const data = await res.json();
 
       if (data.success) {
         uploadedData = data;
@@ -2999,7 +3054,7 @@ Would you be open to a brief conversation this week?</textarea>
     goToStep(4);
 
     try {
-      const res = await fetch('/api/campaigns/preview', {
+      const { data } = await apiFetch('/api/campaigns/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3013,8 +3068,6 @@ Would you be open to a brief conversation this week?</textarea>
           sampleCount: 3
         })
       });
-
-      const data = await res.json();
       if (data.success && data.previews) {
         renderPreviewCards(data.previews);
         // Update Step 5 manifest
@@ -3082,7 +3135,7 @@ Would you be open to a brief conversation this week?</textarea>
     btn.textContent = 'Initiating Dispatch...';
 
     try {
-      const res = await fetch('/api/campaigns/send', {
+      const { data } = await apiFetch('/api/campaigns/send', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
@@ -3104,8 +3157,6 @@ Would you be open to a brief conversation this week?</textarea>
           attachment: currentAttachment
         })
       });
-
-      const data = await res.json();
       if (data.success) {
         showToast('Campaign launched successfully!');
         activeCampaignId = data.campaignId;
@@ -3131,8 +3182,7 @@ Would you be open to a brief conversation this week?</textarea>
 
     activePollInterval = setInterval(async () => {
       try {
-        const res = await fetch(`/api/campaigns/${campaignId}`);
-        const data = await res.json();
+        const { data } = await apiFetch(`/api/campaigns/${campaignId}`);
         if (data.success && data.campaign) {
           updateLiveProgressUI(data.campaign, data.logs || []);
         }
@@ -3186,7 +3236,7 @@ Would you be open to a brief conversation this week?</textarea>
 
   async function pauseActiveCampaign() {
     if (!activeCampaignId) return;
-    await fetch(`/api/campaigns/${activeCampaignId}/pause`, { method: 'POST' });
+    await apiFetch(`/api/campaigns/${activeCampaignId}/pause`, { method: 'POST' });
     document.getElementById('btnPauseLive').style.display = 'none';
     document.getElementById('btnResumeLive').style.display = 'inline-flex';
     showToast('Campaign paused.');
@@ -3194,7 +3244,7 @@ Would you be open to a brief conversation this week?</textarea>
 
   async function resumeActiveCampaign() {
     if (!activeCampaignId) return;
-    await fetch(`/api/campaigns/${activeCampaignId}/resume`, { method: 'POST' });
+    await apiFetch(`/api/campaigns/${activeCampaignId}/resume`, { method: 'POST' });
     document.getElementById('btnPauseLive').style.display = 'inline-flex';
     document.getElementById('btnResumeLive').style.display = 'none';
     showToast('Campaign resumed.');
@@ -3203,7 +3253,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function cancelActiveCampaign() {
     if (!activeCampaignId) return;
     if (confirm('Are you sure you want to cancel the remainder of this campaign?')) {
-      await fetch(`/api/campaigns/${activeCampaignId}/cancel`, { method: 'POST' });
+      await apiFetch(`/api/campaigns/${activeCampaignId}/cancel`, { method: 'POST' });
       showToast('Campaign cancelled.');
     }
   }
@@ -3214,8 +3264,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function fetchStats() {
     if (!currentUser) return;
     try {
-      const res = await fetch('/api/stats', { headers: getAuthHeaders() });
-      const data = await res.json();
+      const { data } = await apiFetch('/api/stats', { headers: getAuthHeaders() });
       if (data.success && data.stats) {
         document.getElementById('statSentToday').textContent = data.stats.sentToday;
         document.getElementById('statTotalSent').textContent = data.stats.totalSent;
@@ -3237,8 +3286,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function fetchCampaigns() {
     if (!currentUser) return;
     try {
-      const res = await fetch('/api/campaigns', { headers: getAuthHeaders() });
-      const data = await res.json();
+      const { data } = await apiFetch('/api/campaigns', { headers: getAuthHeaders() });
       const tbody = document.getElementById('dashboardCampaignsTableBody');
 
       if (data.success && data.campaigns && data.campaigns.length > 0) {
@@ -3274,8 +3322,7 @@ Would you be open to a brief conversation this week?</textarea>
   async function fetchHistory() {
     if (!currentUser) return;
     try {
-      const res = await fetch('/api/history', { headers: getAuthHeaders() });
-      const data = await res.json();
+      const { data } = await apiFetch('/api/history', { headers: getAuthHeaders() });
       renderHistoryTable(data.emails || []);
     } catch (err) {
       console.error('Error loading history:', err);
@@ -3314,8 +3361,7 @@ Would you be open to a brief conversation this week?</textarea>
     if (status) query.append('status', status);
 
     try {
-      const res = await fetch(`/api/history?${query.toString()}`, { headers: getAuthHeaders() });
-      const data = await res.json();
+      const { data } = await apiFetch(`/api/history?${query.toString()}`, { headers: getAuthHeaders() });
       renderHistoryTable(data.emails || []);
     } catch (err) {
       console.error('Error filtering history:', err);

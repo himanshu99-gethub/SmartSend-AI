@@ -45,22 +45,41 @@ app.use((req, res, next) => {
   next();
 });
 
-// Strict CORS Lockdown (Allows only trusted origins)
+// Strict CORS Lockdown (Allows trusted local/same-origin & configured APP_URL)
 const allowedOrigins = [
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+  `http://[::1]:${PORT}`,
   'http://localhost:3000',
   'http://127.0.0.1:3000',
+  'http://localhost:5500',
+  'http://127.0.0.1:5500',
   process.env.APP_URL
 ].filter(Boolean);
 
-app.use(cors({
-  origin: function(origin, callback) {
-    if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
-      return callback(null, true);
-    }
-    return callback(new Error('Blocked by CORS policy.'));
-  },
-  credentials: true
-}));
+app.use((req, res, next) => {
+  const hostHeader = req.get('host');
+  const sameOriginHttp = hostHeader ? `http://${hostHeader}` : null;
+  const sameOriginHttps = hostHeader ? `https://${hostHeader}` : null;
+
+  cors({
+    origin: function(origin, callback) {
+      if (
+        !origin ||
+        allowedOrigins.includes(origin) ||
+        allowedOrigins.includes('*') ||
+        (sameOriginHttp && origin === sameOriginHttp) ||
+        (sameOriginHttps && origin === sameOriginHttps)
+      ) {
+        return callback(null, true);
+      }
+      const corsErr = new Error('Blocked by CORS policy.');
+      corsErr.status = 403;
+      return callback(corsErr);
+    },
+    credentials: true
+  })(req, res, next);
+});
 
 // Robust sliding-window in-memory rate limiter
 const rateLimitBuckets = new Map();
@@ -208,8 +227,10 @@ function readDB() {
 function writeDB(data) {
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+    return true;
   } catch (err) {
     console.error('Error writing DB:', err);
+    return false;
   }
 }
 
@@ -327,39 +348,58 @@ app.post('/api/credentials', (req, res) => {
     return res.status(401).json({ success: false, message: 'Authentication required. Please sign in to save credentials.' });
   }
 
-  const { senderEmail, appPassword, smtpHost, smtpPort, secure, mode } = req.body;
-  if (!senderEmail) {
-    return res.status(400).json({ success: false, message: 'Sender Email is required.' });
+  const { senderEmail, appPassword, smtpHost, smtpPort, secure, mode } = req.body || {};
+  if (!senderEmail || !isValidEmail(senderEmail)) {
+    return res.status(400).json({ success: false, message: 'A valid Sender Email address is required.' });
+  }
+
+  const parsedPort = parseInt(smtpPort, 10) || 587;
+  if (parsedPort < 1 || parsedPort > 65535) {
+    return res.status(400).json({ success: false, message: 'SMTP Port must be between 1 and 65535.' });
   }
 
   const db = readDB();
-  const credId = 'cred_' + Date.now();
-  const cleanPass = appPassword ? appPassword.replace(/\s+/g, '') : '';
+  if (!Array.isArray(db.credentials)) {
+    db.credentials = [];
+  }
+
+  const normalizedSender = senderEmail.trim();
+  const cleanPass = appPassword ? String(appPassword).replace(/\s+/g, '') : '';
+  const existingIdx = db.credentials.findIndex(
+    c => c && c.userId === userId && (c.senderEmail || '').toLowerCase() === normalizedSender.toLowerCase()
+  );
+
+  if (existingIdx < 0 && !cleanPass) {
+    return res.status(400).json({ success: false, message: '16-character App Password is required for new sender credentials.' });
+  }
+
+  const credId = existingIdx >= 0 && db.credentials[existingIdx].id
+    ? db.credentials[existingIdx].id
+    : 'cred_' + Date.now();
+
   const newCred = {
     id: credId,
     userId,
-    userEmail: userEmail || senderEmail.trim(),
-    senderEmail: senderEmail.trim(),
-    smtpHost: smtpHost || 'smtp.gmail.com',
-    smtpPort: parseInt(smtpPort, 10) || 587,
-    secure: secure === true,
+    userEmail: userEmail || normalizedSender,
+    senderEmail: normalizedSender,
+    smtpHost: (smtpHost || 'smtp.gmail.com').trim(),
+    smtpPort: parsedPort,
+    secure: secure === true || parsedPort === 465,
     verified: true,
-    mode: mode || 'saved', // 'saved' or 'session'
-    appPassword: cleanPass,
+    mode: mode === 'session' ? 'session' : 'saved',
+    appPassword: cleanPass || (existingIdx >= 0 ? db.credentials[existingIdx].appPassword : ''),
     updatedAt: new Date().toISOString()
   };
 
-  // Upsert credentials specifically for this userId
-  const existingIdx = db.credentials.findIndex(c => c.userId === userId && c.senderEmail.toLowerCase() === newCred.senderEmail.toLowerCase());
   if (existingIdx >= 0) {
-    if (!cleanPass && db.credentials[existingIdx].appPassword) {
-      newCred.appPassword = db.credentials[existingIdx].appPassword;
-    }
     db.credentials[existingIdx] = { ...db.credentials[existingIdx], ...newCred };
   } else {
     db.credentials.push(newCred);
   }
-  writeDB(db);
+
+  if (!writeDB(db)) {
+    return res.status(500).json({ success: false, message: 'Failed to persist credentials to server storage.' });
+  }
 
   // Return masked credentials to client (never return raw app password)
   return res.json({
@@ -1263,6 +1303,19 @@ app.get('/api/export/:campaignId.csv', (req, res) => {
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', `attachment; filename="campaign-${req.params.campaignId}-logs.csv"`);
   res.send(csv);
+});
+
+// Global JSON Error Handler (prevents HTML 500 responses on /api/* errors)
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  console.error('Server error:', err.message);
+  if (req.path.startsWith('/api')) {
+    return res.status(status).json({
+      success: false,
+      message: err.message || 'Internal server error.'
+    });
+  }
+  return res.status(status).send(err.message || 'Internal server error.');
 });
 
 // Start Server
