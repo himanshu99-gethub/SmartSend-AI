@@ -4,11 +4,15 @@ import { extractText, getDocumentProxy } from 'unpdf';
 
 const DAILY_CAP = 450;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_CAMPAIGN_ROWS = 2000;
 const ALLOWED_CONTACT_EXTS = ['.xlsx', '.xls', '.csv', '.pdf'];
 const ALLOWED_ATTACHMENT_EXTS = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.doc', '.docx', '.txt'];
+const ALLOWED_TONES = new Set(['professional', 'friendly', 'formal', 'short']);
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Per-isolate sliding-window rate limiter buckets
 const rateLimitBuckets = new Map();
+let cachedJwks = { keys: null, fetchedAt: 0 };
 
 function securityHeaders(extra = {}) {
   return {
@@ -17,6 +21,7 @@ function securityHeaders(extra = {}) {
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'X-XSS-Protection': '1; mode=block',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
     ...extra
   };
 }
@@ -41,19 +46,20 @@ function getCorsHeaders(request, env) {
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Credentials': 'true',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, x-user-id, x-user-email',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-user-id, x-user-email',
       'Vary': 'Origin'
     };
   }
   return null;
 }
 
-function jsonResponse(data, status = 200, corsHeaders = {}) {
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: securityHeaders({
       'Content-Type': 'application/json; charset=utf-8',
-      ...corsHeaders
+      'Cache-Control': 'no-store',
+      ...extraHeaders
     })
   });
 }
@@ -80,6 +86,33 @@ function isValidEmail(email) {
   return /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/.test(email.trim());
 }
 
+/**
+ * Blocks loopback, link-local, and private network targets to prevent SMTP SSRF.
+ */
+function isSafeSmtpHost(host) {
+  if (!host || typeof host !== 'string') return false;
+  const h = host.trim().toLowerCase();
+  if (!h || h.length > 253) return false;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.localhost')) {
+    return false;
+  }
+  // Reject IPv6 literals or loopback/ULA
+  if (h.includes(':') || h.startsWith('[')) return false;
+
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.some(n => Number.isNaN(n) || n > 255)) return false;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a >= 224) return false;
+  }
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(h) || !!ipv4Match;
+}
+
 function sanitizeText(val) {
   if (val === null || val === undefined) return '';
   let str = String(val).trim();
@@ -89,17 +122,272 @@ function sanitizeText(val) {
   return str;
 }
 
+function escapeCsvCell(val) {
+  const safe = sanitizeText(val);
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 function getExt(filename = '') {
   const idx = filename.lastIndexOf('.');
   return idx >= 0 ? filename.slice(idx).toLowerCase() : '';
 }
 
+function toBase64Url(bytes) {
+  const bin = Buffer.from(bytes).toString('base64');
+  return bin.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64Url(str) {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  return new Uint8Array(Buffer.from(padded, 'base64'));
+}
+
+function toHex(bytes) {
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function fromHex(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+async function getSecretMaterial(env, keyName) {
+  const configured = env[keyName];
+  if (configured && configured.trim()) return configured.trim();
+
+  // Local dev fallback stored in D1 (never hardcoded in source)
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, created_at TEXT NOT NULL)`
+  ).run();
+  const row = await env.DB.prepare(`SELECT value FROM app_secrets WHERE name = ?`).bind(keyName).first();
+  if (row?.value) return row.value;
+
+  const generated = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO app_secrets (name, value, created_at) VALUES (?, ?, ?)`
+  ).bind(keyName, generated, new Date().toISOString()).run();
+  const saved = await env.DB.prepare(`SELECT value FROM app_secrets WHERE name = ?`).bind(keyName).first();
+  return saved?.value || generated;
+}
+
 async function hashPassword(password) {
-  const encoded = new TextEncoder().encode(password);
-  const digest = await crypto.subtle.digest('SHA-256', encoded);
-  return Array.from(new Uint8Array(digest))
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2$100000$${toHex(salt)}$${toHex(new Uint8Array(derived))}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  if (!storedHash) return { valid: false, needsUpgrade: false };
+  if (storedHash.startsWith('pbkdf2$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return { valid: false, needsUpgrade: false };
+    const iterations = parseInt(parts[1], 10) || 100000;
+    const salt = fromHex(parts[2]);
+    const expected = fromHex(parts[3]);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = new Uint8Array(
+      await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, keyMaterial, 256)
+    );
+    if (derived.length !== expected.length) return { valid: false, needsUpgrade: false };
+    return { valid: crypto.subtle.timingSafeEqual(derived, expected), needsUpgrade: false };
+  }
+
+  // Legacy SHA-256 compatibility check + upgrade signal
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password)));
+  const expected = fromHex(storedHash);
+  if (digest.length !== expected.length) return { valid: false, needsUpgrade: false };
+  const valid = crypto.subtle.timingSafeEqual(digest, expected);
+  return { valid, needsUpgrade: valid };
+}
+
+async function getAesKey(env) {
+  const secret = await getSecretMaterial(env, 'ENCRYPTION_KEY');
+  const keyBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)));
+  return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function encryptSecret(plaintext, env) {
+  if (!plaintext) return '';
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await getAesKey(env);
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext))
+  );
+  return `enc:v1:${toHex(iv)}:${toHex(cipher)}`;
+}
+
+async function decryptSecret(value, env) {
+  if (!value) return '';
+  if (!value.startsWith('enc:v1:')) return value; // Legacy plaintext row compatibility
+  const parts = value.split(':');
+  if (parts.length !== 4) return '';
+  const iv = fromHex(parts[2]);
+  const cipher = fromHex(parts[3]);
+  const key = await getAesKey(env);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  return new TextDecoder().decode(plain);
+}
+
+async function getHmacKey(env) {
+  const secret = await getSecretMaterial(env, 'SESSION_SECRET');
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+async function issueSessionToken(user, env) {
+  const now = Date.now();
+  const payload = {
+    uid: user.uid,
+    email: user.email,
+    iat: now,
+    exp: now + SESSION_TTL_MS
+  };
+  const encodedPayload = toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await getHmacKey(env);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(encodedPayload)));
+  return `${encodedPayload}.${toBase64Url(sig)}`;
+}
+
+async function verifySessionToken(token, env) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encodedPayload, encodedSig] = parts;
+  try {
+    const key = await getHmacKey(env);
+    const sigBytes = fromBase64Url(encodedSig);
+    const valid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes,
+      new TextEncoder().encode(encodedPayload)
+    );
+    if (!valid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(encodedPayload)));
+    if (!payload?.uid || !payload?.exp || payload.exp < Date.now()) return null;
+    return { userId: payload.uid, userEmail: payload.email || '' };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(idToken, projectId) {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const segments = idToken.split('.');
+  if (segments.length !== 3) return null;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(fromBase64Url(segments[0])));
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(segments[1])));
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (
+      header.alg !== 'RS256' ||
+      !header.kid ||
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      !payload.sub ||
+      !payload.exp ||
+      payload.exp < nowSec
+    ) {
+      return null;
+    }
+
+    if (!cachedJwks.keys || Date.now() - cachedJwks.fetchedAt > 3600000) {
+      const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
+      const data = await res.json();
+      if (Array.isArray(data.keys)) {
+        cachedJwks = { keys: data.keys, fetchedAt: Date.now() };
+      }
+    }
+
+    const jwk = (cachedJwks.keys || []).find(k => k.kid === header.kid);
+    if (!jwk) return null;
+
+    const publicKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+
+    const signedData = new TextEncoder().encode(`${segments[0]}.${segments[1]}`);
+    const signature = fromBase64Url(segments[2]);
+    const verified = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', publicKey, signature, signedData);
+    if (!verified) return null;
+
+    return {
+      uid: payload.sub,
+      email: payload.email || '',
+      displayName: payload.name || ''
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getCookieValue(request, cookieName) {
+  const cookieHeader = request.headers.get('Cookie');
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === cookieName) return decodeURIComponent(v.join('='));
+  }
+  return null;
+}
+
+function buildSessionCookieHeader(token, isHttps) {
+  const parts = [
+    `smartsend_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function buildClearSessionCookieHeader(isHttps) {
+  const parts = ['smartsend_session=', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+async function getAuthenticatedUser(request, env) {
+  const authHeader = request.headers.get('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const cookieToken = getCookieValue(request, 'smartsend_session');
+  const token = bearer || cookieToken;
+  if (!token) return { userId: null, userEmail: null };
+  const verified = await verifySessionToken(token, env);
+  if (!verified) return { userId: null, userEmail: null };
+  return verified;
 }
 
 function generateId(prefix) {
@@ -112,13 +400,6 @@ async function readJsonBody(request) {
   } catch {
     return null;
   }
-}
-
-function getAuthUser(request, body = null) {
-  const url = new URL(request.url);
-  const userId = request.headers.get('x-user-id') || url.searchParams.get('userId') || body?.userId || null;
-  const userEmail = request.headers.get('x-user-email') || url.searchParams.get('userEmail') || body?.userEmail || null;
-  return { userId, userEmail };
 }
 
 function localSmartTemplateGenerator(prompt, tone = 'professional', headers = []) {
@@ -270,14 +551,10 @@ function mapEmailRow(row) {
   };
 }
 
-/**
- * Processes up to `maxBatchSize` emails for a running campaign within Worker waitUntil time budget.
- */
 async function processCampaignChunk(campaignId, env, maxBatchSize = 8) {
   const now = Date.now();
   const lockUntil = now + 28000;
 
-  // Claim processing lease atomically
   const claim = await env.DB.prepare(
     `UPDATE campaigns
      SET processing_until = ?
@@ -294,11 +571,11 @@ async function processCampaignChunk(campaignId, env, maxBatchSize = 8) {
     if (!campaign || campaign.status !== 'running') return;
 
     const rows = JSON.parse(campaign.rows_json || '[]');
-    let nextIndex = campaign.next_index || 0;
+    const nextIndex = campaign.next_index || 0;
 
     if (nextIndex >= rows.length) {
       await env.DB.prepare(
-        `UPDATE campaigns SET status = 'completed', queued_count = 0, completed_at = ?, processing_until = 0 WHERE id = ?`
+        `UPDATE campaigns SET status = 'completed', queued_count = 0, completed_at = ?, app_password = '', processing_until = 0 WHERE id = ?`
       ).bind(new Date().toISOString(), campaignId).run();
       return;
     }
@@ -322,9 +599,10 @@ async function processCampaignChunk(campaignId, env, maxBatchSize = 8) {
       }
     }
 
+    const plainAppPassword = await decryptSecret(campaign.app_password, env);
     const smtpConfig = buildSmtpConfig({
       senderEmail: campaign.sender_email,
-      appPassword: campaign.app_password,
+      appPassword: plainAppPassword,
       smtpHost: campaign.smtp_host,
       smtpPort: campaign.smtp_port,
       secure: !!campaign.secure
@@ -336,7 +614,6 @@ async function processCampaignChunk(campaignId, env, maxBatchSize = 8) {
     const startedChunkAt = Date.now();
 
     for (let i = nextIndex; i < batchEnd; i++) {
-      // Respect Worker waitUntil ~25s budget safely
       if (Date.now() - startedChunkAt > 20000) break;
 
       const latest = await env.DB.prepare(`SELECT status FROM campaigns WHERE id = ?`).bind(campaignId).first();
@@ -416,7 +693,7 @@ async function processCampaignChunk(campaignId, env, maxBatchSize = 8) {
 
       if (newNextIndex >= rows.length) {
         await env.DB.prepare(
-          `UPDATE campaigns SET status = 'completed', queued_count = 0, completed_at = ? WHERE id = ?`
+          `UPDATE campaigns SET status = 'completed', queued_count = 0, completed_at = ?, app_password = '' WHERE id = ?`
         ).bind(new Date().toISOString(), campaignId).run();
         break;
       }
@@ -439,6 +716,7 @@ async function handleApiRequest(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
+  const isHttps = url.protocol === 'https:';
 
   const corsHeaders = getCorsHeaders(request, env);
   if (corsHeaders === null) {
@@ -455,7 +733,7 @@ async function handleApiRequest(request, env, ctx) {
   try {
     // GET /api/config
     if (path === '/api/config' && method === 'GET') {
-      const hasKey = !!(env.OPENROUTER_API_KEY || env.VITE_OPENROUTER_API_KEY);
+      const hasKey = !!(env.OPENROUTER_API_KEY || env.VITE_OPENROUTER_API_KEY || env.OPENROUTER_API);
       return jsonResponse({
         success: true,
         hasOpenRouterKey: hasKey,
@@ -474,11 +752,11 @@ async function handleApiRequest(request, env, ctx) {
 
       const body = await readJsonBody(request);
       const { email, password, displayName } = body || {};
-      if (!email || !password) {
-        return jsonResponse({ success: false, message: 'Email and password are required.' }, 400, corsHeaders);
+      if (!email || !password || !isValidEmail(email)) {
+        return jsonResponse({ success: false, message: 'A valid email and password are required.' }, 400, corsHeaders);
       }
-      if (password.length < 6) {
-        return jsonResponse({ success: false, message: 'Password must be at least 6 characters.' }, 400, corsHeaders);
+      if (password.length < 6 || password.length > 128) {
+        return jsonResponse({ success: false, message: 'Password must be between 6 and 128 characters.' }, 400, corsHeaders);
       }
 
       const normalizedEmail = email.trim().toLowerCase();
@@ -489,7 +767,7 @@ async function handleApiRequest(request, env, ctx) {
 
       const uid = generateId('usr');
       const now = new Date().toISOString();
-      const name = displayName ? displayName.trim() : normalizedEmail.split('@')[0];
+      const name = displayName ? String(displayName).trim().slice(0, 80) : normalizedEmail.split('@')[0];
       const passwordHash = await hashPassword(password);
 
       await env.DB.prepare(
@@ -497,11 +775,15 @@ async function handleApiRequest(request, env, ctx) {
          VALUES (?, ?, ?, ?, 'password', 'free', ?, ?, ?)`
       ).bind(uid, normalizedEmail, name, passwordHash, DAILY_CAP, now, now).run();
 
+      const userObj = { uid, email: normalizedEmail, displayName: name, plan: 'free', dailyCap: DAILY_CAP, createdAt: now, lastLoginAt: now };
+      const token = await issueSessionToken(userObj, env);
+
       return jsonResponse({
         success: true,
-        user: { uid, email: normalizedEmail, displayName: name, plan: 'free', dailyCap: DAILY_CAP, createdAt: now, lastLoginAt: now },
+        user: userObj,
+        token,
         message: 'Account created successfully.'
-      }, 200, corsHeaders);
+      }, 200, { ...corsHeaders, 'Set-Cookie': buildSessionCookieHeader(token, isHttps) });
     }
 
     // POST /api/auth/login
@@ -516,53 +798,64 @@ async function handleApiRequest(request, env, ctx) {
       }
 
       const normalizedEmail = email.trim().toLowerCase();
-      const hashed = await hashPassword(password);
       const user = await env.DB.prepare(
-        `SELECT uid, email, display_name, plan, daily_cap, created_at FROM users WHERE email = ? AND password_hash = ?`
-      ).bind(normalizedEmail, hashed).first();
+        `SELECT uid, email, display_name, password_hash, plan, daily_cap, created_at FROM users WHERE email = ?`
+      ).bind(normalizedEmail).first();
 
-      if (!user) {
+      const check = user ? await verifyPassword(password, user.password_hash) : { valid: false, needsUpgrade: false };
+      if (!user || !check.valid) {
         return jsonResponse({ success: false, message: 'Invalid email address or password.' }, 401, corsHeaders);
       }
 
       const now = new Date().toISOString();
-      await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE uid = ?`).bind(now, user.uid).run();
+      if (check.needsUpgrade) {
+        const upgradedHash = await hashPassword(password);
+        await env.DB.prepare(`UPDATE users SET last_login_at = ?, password_hash = ? WHERE uid = ?`).bind(now, upgradedHash, user.uid).run();
+      } else {
+        await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE uid = ?`).bind(now, user.uid).run();
+      }
+
+      const userObj = {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.display_name,
+        plan: user.plan,
+        dailyCap: user.daily_cap,
+        createdAt: user.created_at,
+        lastLoginAt: now
+      };
+      const token = await issueSessionToken(userObj, env);
 
       return jsonResponse({
         success: true,
-        user: {
-          uid: user.uid,
-          email: user.email,
-          displayName: user.display_name,
-          plan: user.plan,
-          dailyCap: user.daily_cap,
-          createdAt: user.created_at,
-          lastLoginAt: now
-        },
+        user: userObj,
+        token,
         message: 'Signed in successfully.'
-      }, 200, corsHeaders);
+      }, 200, { ...corsHeaders, 'Set-Cookie': buildSessionCookieHeader(token, isHttps) });
     }
 
-    // POST /api/auth/google
+    // POST /api/auth/google (Verifies Firebase ID Token cryptographically)
     if (path === '/api/auth/google' && method === 'POST') {
       const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
 
       const body = await readJsonBody(request);
-      const { email, displayName, googleUid } = body || {};
-      if (!email) {
-        return jsonResponse({ success: false, message: 'Email is required for Google Sign-in.' }, 400, corsHeaders);
+      const { idToken, displayName } = body || {};
+      const projectId = env.FIREBASE_PROJECT_ID || 'send-mail-f73f9';
+      const verifiedFb = await verifyFirebaseIdToken(idToken, projectId);
+      if (!verifiedFb || !verifiedFb.email) {
+        return jsonResponse({ success: false, message: 'Valid Firebase authentication token is required.' }, 401, corsHeaders);
       }
 
-      const normalizedEmail = email.trim().toLowerCase();
+      const normalizedEmail = verifiedFb.email.trim().toLowerCase();
       const now = new Date().toISOString();
       let user = await env.DB.prepare(
         `SELECT uid, email, display_name, plan, daily_cap, created_at FROM users WHERE email = ?`
       ).bind(normalizedEmail).first();
 
       if (!user) {
-        const uid = googleUid || generateId('usr_g');
-        const name = displayName || normalizedEmail.split('@')[0];
+        const uid = verifiedFb.uid;
+        const name = (displayName || verifiedFb.displayName || normalizedEmail.split('@')[0]).trim().slice(0, 80);
         await env.DB.prepare(
           `INSERT INTO users (uid, email, display_name, provider, plan, daily_cap, created_at, last_login_at)
            VALUES (?, ?, ?, 'google', 'free', ?, ?, ?)`
@@ -572,19 +865,32 @@ async function handleApiRequest(request, env, ctx) {
         await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE uid = ?`).bind(now, user.uid).run();
       }
 
+      const userObj = {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.display_name,
+        plan: user.plan,
+        dailyCap: user.daily_cap,
+        createdAt: user.created_at,
+        lastLoginAt: now
+      };
+      const token = await issueSessionToken(userObj, env);
+
       return jsonResponse({
         success: true,
-        user: {
-          uid: user.uid,
-          email: user.email,
-          displayName: user.display_name,
-          plan: user.plan,
-          dailyCap: user.daily_cap,
-          createdAt: user.created_at,
-          lastLoginAt: now
-        },
+        user: userObj,
+        token,
         message: 'Signed in with Google.'
-      }, 200, corsHeaders);
+      }, 200, { ...corsHeaders, 'Set-Cookie': buildSessionCookieHeader(token, isHttps) });
+    }
+
+    // POST /api/auth/logout
+    if (path === '/api/auth/logout' && method === 'POST') {
+      return jsonResponse(
+        { success: true, message: 'Signed out.' },
+        200,
+        { ...corsHeaders, 'Set-Cookie': buildClearSessionCookieHeader(isHttps) }
+      );
     }
 
     // GET /api/auth/demo (Disabled)
@@ -594,7 +900,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // DELETE /api/auth/account
     if (path === '/api/auth/account' && method === 'DELETE') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required to delete account.' }, 401, corsHeaders);
       }
@@ -608,23 +914,42 @@ async function handleApiRequest(request, env, ctx) {
         env.DB.prepare(`DELETE FROM users WHERE uid = ?`).bind(userId)
       ]);
 
-      return jsonResponse({ success: true, message: 'Your account data, credentials, and campaigns have been permanently deleted.' }, 200, corsHeaders);
+      return jsonResponse(
+        { success: true, message: 'Your account data, credentials, and campaigns have been permanently deleted.' },
+        200,
+        { ...corsHeaders, 'Set-Cookie': buildClearSessionCookieHeader(isHttps) }
+      );
     }
 
-    // POST /api/credentials/test
+    // POST /api/credentials/test (Authenticated + SSRF protected)
     if (path === '/api/credentials/test' && method === 'POST') {
-      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many login attempts. Please wait 5 minutes before trying again.', corsHeaders);
+      const limited = checkRateLimit(request, 'auth', 300000, 12, 'Too many verification attempts. Please wait 5 minutes before trying again.', corsHeaders);
       if (limited) return limited;
+
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required to test SMTP credentials.' }, 401, corsHeaders);
+      }
 
       const body = await readJsonBody(request);
       const { senderEmail, appPassword, smtpHost, smtpPort, secure } = body || {};
-      if (!senderEmail || !appPassword) {
-        return jsonResponse({ success: false, message: 'Sender Email and App Password are required.' }, 400, corsHeaders);
+      if (!senderEmail || !appPassword || !isValidEmail(senderEmail)) {
+        return jsonResponse({ success: false, message: 'Valid Sender Email and App Password are required.' }, 400, corsHeaders);
+      }
+
+      const host = (smtpHost || 'smtp.gmail.com').trim();
+      if (!isSafeSmtpHost(host)) {
+        return jsonResponse({ success: false, message: 'Invalid or restricted SMTP host address.' }, 400, corsHeaders);
+      }
+
+      const parsedPort = parseInt(smtpPort, 10) || 587;
+      if (parsedPort < 1 || parsedPort > 65535) {
+        return jsonResponse({ success: false, message: 'SMTP Port must be between 1 and 65535.' }, 400, corsHeaders);
       }
 
       let mailer = null;
       try {
-        const config = buildSmtpConfig({ senderEmail, appPassword, smtpHost, smtpPort, secure });
+        const config = buildSmtpConfig({ senderEmail, appPassword, smtpHost: host, smtpPort: parsedPort, secure });
         mailer = await WorkerMailer.connect(config);
         return jsonResponse({
           success: true,
@@ -643,17 +968,22 @@ async function handleApiRequest(request, env, ctx) {
       }
     }
 
-    // POST /api/credentials
+    // POST /api/credentials (Encrypted at rest with AES-256-GCM)
     if (path === '/api/credentials' && method === 'POST') {
-      const body = await readJsonBody(request);
-      const { userId, userEmail } = getAuthUser(request, body);
+      const { userId, userEmail } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required. Please sign in to save credentials.' }, 401, corsHeaders);
       }
 
+      const body = await readJsonBody(request);
       const { senderEmail, appPassword, smtpHost, smtpPort, secure, mode } = body || {};
       if (!senderEmail || !isValidEmail(senderEmail)) {
         return jsonResponse({ success: false, message: 'A valid Sender Email address is required.' }, 400, corsHeaders);
+      }
+
+      const host = (smtpHost || 'smtp.gmail.com').trim();
+      if (!isSafeSmtpHost(host)) {
+        return jsonResponse({ success: false, message: 'Invalid or restricted SMTP host address.' }, 400, corsHeaders);
       }
 
       const parsedPort = parseInt(smtpPort, 10) || 587;
@@ -672,8 +1002,7 @@ async function handleApiRequest(request, env, ctx) {
       }
 
       const credId = existing?.id || generateId('cred');
-      const finalPass = cleanPass || existing.app_password;
-      const host = (smtpHost || 'smtp.gmail.com').trim();
+      const encryptedPass = cleanPass ? await encryptSecret(cleanPass, env) : existing.app_password;
       const isSecure = (secure === true || parsedPort === 465) ? 1 : 0;
       const credMode = mode === 'session' ? 'session' : 'saved';
       const now = new Date().toISOString();
@@ -690,7 +1019,7 @@ async function handleApiRequest(request, env, ctx) {
            mode = excluded.mode,
            app_password = excluded.app_password,
            updated_at = excluded.updated_at`
-      ).bind(credId, userId, userEmail || senderEmail.trim(), senderEmail.trim(), host, parsedPort, isSecure, credMode, finalPass, now).run();
+      ).bind(credId, userId, userEmail || senderEmail.trim(), senderEmail.trim(), host, parsedPort, isSecure, credMode, encryptedPass, now).run();
 
       return jsonResponse({
         success: true,
@@ -708,7 +1037,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // GET /api/credentials
     if (path === '/api/credentials' && method === 'GET') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required.', credentials: [] }, 401, corsHeaders);
       }
@@ -733,7 +1062,7 @@ async function handleApiRequest(request, env, ctx) {
     // DELETE /api/credentials/:id
     const deleteCredMatch = path.match(/^\/api\/credentials\/([^/]+)$/);
     if (deleteCredMatch && method === 'DELETE') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required.' }, 401, corsHeaders);
       }
@@ -743,7 +1072,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/uploads/parse
     if (path === '/api/uploads/parse' && method === 'POST') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required to parse contact files.' }, 401, corsHeaders);
       }
@@ -778,7 +1107,7 @@ async function handleApiRequest(request, env, ctx) {
 
         if (rawJson.length > 0) {
           headers = Object.keys(rawJson[0]).map(h => h.trim());
-          rows = rawJson.map(row => {
+          rows = rawJson.slice(0, MAX_CAMPAIGN_ROWS).map(row => {
             const cleanRow = {};
             for (const key of headers) {
               cleanRow[key] = sanitizeText(row[key]);
@@ -792,7 +1121,7 @@ async function handleApiRequest(request, env, ctx) {
         try { await pdf.loadingTask.destroy(); } catch {}
 
         const matches = (text || '').match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g) || [];
-        const uniqueEmails = [...new Set(matches.map(e => e.toLowerCase()))];
+        const uniqueEmails = [...new Set(matches.map(e => e.toLowerCase()))].slice(0, MAX_CAMPAIGN_ROWS);
         headers = ['Email', 'Name', 'Context'];
         rows = uniqueEmails.map(email => {
           const namePart = email.split('@')[0].replace(/[._-]/g, ' ');
@@ -877,7 +1206,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/uploads/attachment
     if (path === '/api/uploads/attachment' && method === 'POST') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required to upload attachments.' }, 401, corsHeaders);
       }
@@ -930,24 +1259,26 @@ async function handleApiRequest(request, env, ctx) {
       const limited = checkRateLimit(request, 'ai', 60000, 15, 'AI generation rate limit reached. Please wait a minute.', corsHeaders);
       if (limited) return limited;
 
-      const body = await readJsonBody(request);
-      const { userId } = getAuthUser(request, body);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required for AI email generation.' }, 401, corsHeaders);
       }
 
+      const body = await readJsonBody(request);
       const { prompt, tone = 'professional', headers = [], userApiKey, model } = body || {};
-      const apiKey = userApiKey || env.OPENROUTER_API_KEY || env.VITE_OPENROUTER_API_KEY;
+      const safeTone = ALLOWED_TONES.has(tone) ? tone : 'professional';
+      const apiKey = userApiKey || env.OPENROUTER_API_KEY || env.VITE_OPENROUTER_API_KEY || env.OPENROUTER_API;
       const targetModel = model || env.OPENROUTER_MODEL || 'google/gemini-2.0-flash-001';
 
-      if (!prompt || !prompt.trim()) {
+      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
         return jsonResponse({ success: false, message: 'Please provide a prompt describing the email.' }, 400, corsHeaders);
       }
       if (prompt.length > 2000) {
         return jsonResponse({ success: false, message: 'Prompt exceeds maximum allowed length (2,000 characters).' }, 400, corsHeaders);
       }
 
-      const availableHeaders = headers.length > 0 ? headers.join(', ') : 'Name, Company, Email';
+      const safeHeaders = Array.isArray(headers) ? headers.slice(0, 20).map(h => String(h).slice(0, 50)) : [];
+      const availableHeaders = safeHeaders.length > 0 ? safeHeaders.join(', ') : 'Name, Company, Email';
       if (apiKey && apiKey.trim()) {
         try {
           const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -963,7 +1294,7 @@ async function handleApiRequest(request, env, ctx) {
               messages: [
                 {
                   role: 'system',
-                  content: `You are an executive email copywriter.\nGenerate an engaging email subject and body based on the user's prompt.\nTone: ${tone}.\nAvailable placeholders from contacts sheet: [${availableHeaders}].\nEmbed placeholders naturally in double curly braces (e.g. {{Name}}, {{Company}}).\nReturn ONLY raw JSON in this exact structure without markdown backticks or explanation:\n{"subject": "...", "body": "..."}`
+                  content: `You are an executive email copywriter.\nGenerate an engaging email subject and body based on the user's prompt.\nTone: ${safeTone}.\nAvailable placeholders from contacts sheet: [${availableHeaders}].\nEmbed placeholders naturally in double curly braces (e.g. {{Name}}, {{Company}}).\nReturn ONLY raw JSON in this exact structure without markdown backticks or explanation:\n{"subject": "...", "body": "..."}`
                 },
                 { role: 'user', content: prompt }
               ],
@@ -986,7 +1317,7 @@ async function handleApiRequest(request, env, ctx) {
           }
           throw new Error(data.error?.message || 'OpenRouter returned no choices.');
         } catch (err) {
-          const fallback = localSmartTemplateGenerator(prompt, tone, headers);
+          const fallback = localSmartTemplateGenerator(prompt, safeTone, safeHeaders);
           return jsonResponse({
             success: true,
             subject: fallback.subject,
@@ -997,7 +1328,7 @@ async function handleApiRequest(request, env, ctx) {
         }
       }
 
-      const fallback = localSmartTemplateGenerator(prompt, tone, headers);
+      const fallback = localSmartTemplateGenerator(prompt, safeTone, safeHeaders);
       return jsonResponse({
         success: true,
         subject: fallback.subject,
@@ -1007,16 +1338,23 @@ async function handleApiRequest(request, env, ctx) {
       }, 200, corsHeaders);
     }
 
-    // POST /api/campaigns/preview
+    // POST /api/campaigns/preview (Authenticated)
     if (path === '/api/campaigns/preview' && method === 'POST') {
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required for campaign preview.' }, 401, corsHeaders);
+      }
+
       const body = await readJsonBody(request);
-      const { prompt, subjectTemplate, tone, rows, nameCol, companyCol, emailCol, sampleCount = 3 } = body || {};
-      if (!rows || !rows.length) {
+      const { prompt, subjectTemplate, tone = 'professional', rows, nameCol, companyCol, emailCol, sampleCount = 3 } = body || {};
+      if (!Array.isArray(rows) || !rows.length) {
         return jsonResponse({ success: false, message: 'No rows provided for preview.' }, 400, corsHeaders);
       }
 
-      const samples = rows.slice(0, Math.min(rows.length, sampleCount)).map((row, idx) => {
-        const draft = generateAIEmailDraft(prompt, subjectTemplate, tone, row, nameCol, companyCol);
+      const safeTone = ALLOWED_TONES.has(tone) ? tone : 'professional';
+      const safeCount = Math.min(Math.max(1, parseInt(sampleCount, 10) || 3), 10);
+      const samples = rows.slice(0, Math.min(rows.length, safeCount)).map((row, idx) => {
+        const draft = generateAIEmailDraft(prompt, subjectTemplate, safeTone, row, nameCol, companyCol);
         return {
           index: idx + 1,
           to: row[emailCol] || row.Email || 'recipient@example.com',
@@ -1031,12 +1369,12 @@ async function handleApiRequest(request, env, ctx) {
 
     // POST /api/campaigns/send
     if (path === '/api/campaigns/send' && method === 'POST') {
-      const body = await readJsonBody(request);
-      const { userId, userEmail } = getAuthUser(request, body);
+      const { userId, userEmail } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required. Please sign in to launch campaigns.' }, 401, corsHeaders);
       }
 
+      const body = await readJsonBody(request);
       const {
         name,
         senderEmail,
@@ -1057,12 +1395,12 @@ async function handleApiRequest(request, env, ctx) {
         attachment = null
       } = body || {};
 
-      if (!senderEmail) {
-        return jsonResponse({ success: false, message: 'Sender Email is required.' }, 400, corsHeaders);
+      if (!senderEmail || !isValidEmail(senderEmail)) {
+        return jsonResponse({ success: false, message: 'A valid Sender Email is required.' }, 400, corsHeaders);
       }
 
       let effectivePassword = appPassword ? String(appPassword).replace(/\s+/g, '') : '';
-      let effectiveHost = smtpHost || 'smtp.gmail.com';
+      let effectiveHost = (smtpHost || 'smtp.gmail.com').trim();
       let effectivePort = parseInt(smtpPort, 10) || 587;
       let effectiveSecure = secure === true || effectivePort === 465;
 
@@ -1071,21 +1409,30 @@ async function handleApiRequest(request, env, ctx) {
           `SELECT app_password, smtp_host, smtp_port, secure FROM credentials WHERE user_id = ? AND lower(sender_email) = ?`
         ).bind(userId, senderEmail.trim().toLowerCase()).first();
         if (cred) {
-          effectivePassword = cred.app_password;
-          effectiveHost = smtpHost || cred.smtp_host;
+          effectivePassword = await decryptSecret(cred.app_password, env);
+          effectiveHost = smtpHost ? smtpHost.trim() : cred.smtp_host;
           effectivePort = parseInt(smtpPort, 10) || cred.smtp_port;
           effectiveSecure = secure === true || !!cred.secure || effectivePort === 465;
         }
       }
 
+      if (!isSafeSmtpHost(effectiveHost)) {
+        return jsonResponse({ success: false, message: 'Invalid or restricted SMTP host address.' }, 400, corsHeaders);
+      }
+      if (effectivePort < 1 || effectivePort > 65535) {
+        return jsonResponse({ success: false, message: 'SMTP Port must be between 1 and 65535.' }, 400, corsHeaders);
+      }
       if (!effectivePassword) {
         return jsonResponse({
           success: false,
           message: 'App Password is required for this sender. Please connect your Gmail & 16-character App Password in the Connect Email tab.'
         }, 400, corsHeaders);
       }
-      if (!rows || !rows.length) {
+      if (!Array.isArray(rows) || !rows.length) {
         return jsonResponse({ success: false, message: 'No recipient rows to send.' }, 400, corsHeaders);
+      }
+      if (rows.length > MAX_CAMPAIGN_ROWS) {
+        return jsonResponse({ success: false, message: `Maximum ${MAX_CAMPAIGN_ROWS} recipients allowed per campaign.` }, 400, corsHeaders);
       }
       if (!emailCol) {
         return jsonResponse({ success: false, message: 'Email column must be selected.' }, 400, corsHeaders);
@@ -1094,15 +1441,33 @@ async function handleApiRequest(request, env, ctx) {
         return jsonResponse({ success: false, message: 'You must confirm permission to email recipients.' }, 400, corsHeaders);
       }
 
-      const targetRows = rows.filter(r => r[emailCol] && isValidEmail(String(r[emailCol]).trim()));
+      const targetRows = rows.filter(r => r && r[emailCol] && isValidEmail(String(r[emailCol]).trim()));
       if (!targetRows.length) {
         return jsonResponse({ success: false, message: 'No valid recipient email addresses found in the selection.' }, 400, corsHeaders);
       }
 
+      // Enforce daily quota server-side (AUDIT.md 3.5)
+      const today = new Date().toISOString().slice(0, 10);
+      const usageRow = await env.DB.prepare(`SELECT sent_count FROM usage WHERE usage_key = ?`).bind(`${today}_${userId}`).first();
+      const sentToday = usageRow?.sent_count || 0;
+      const dailyRemaining = Math.max(0, DAILY_CAP - sentToday);
+      if (sentToday >= DAILY_CAP || targetRows.length > dailyRemaining) {
+        return jsonResponse({
+          success: false,
+          message: `Daily quota limit exceeded (${DAILY_CAP}/day). Remaining today: ${dailyRemaining} emails.`
+        }, 429, corsHeaders);
+      }
+
+      if (attachment?.kvKey && !String(attachment.kvKey).startsWith(`att_${userId}_`)) {
+        return jsonResponse({ success: false, message: 'Invalid attachment reference.' }, 403, corsHeaders);
+      }
+
       const campaignId = generateId('camp');
       const startedAt = new Date().toISOString();
-      const campaignName = name || `Campaign ${startedAt.slice(0, 10)}`;
-      const parsedRate = parseInt(ratePerMin, 10) || 30;
+      const campaignName = String(name || `Campaign ${startedAt.slice(0, 10)}`).slice(0, 120);
+      const parsedRate = Math.min(120, Math.max(1, parseInt(ratePerMin, 10) || 30));
+      const safeTone = ALLOWED_TONES.has(tone) ? tone : 'professional';
+      const encryptedCampaignPass = await encryptSecret(effectivePassword, env);
 
       await env.DB.prepare(
         `INSERT INTO campaigns (
@@ -1117,7 +1482,7 @@ async function handleApiRequest(request, env, ctx) {
         userEmail || senderEmail.trim(),
         campaignName,
         senderEmail.trim(),
-        effectivePassword,
+        encryptedCampaignPass,
         effectiveHost,
         effectivePort,
         effectiveSecure ? 1 : 0,
@@ -1128,9 +1493,9 @@ async function handleApiRequest(request, env, ctx) {
         emailCol,
         nameCol || '',
         companyCol || '',
-        subjectTemplate || '',
-        prompt || '',
-        tone,
+        String(subjectTemplate || '').slice(0, 500),
+        String(prompt || '').slice(0, 5000),
+        safeTone,
         JSON.stringify(targetRows),
         attachment ? JSON.stringify(attachment) : null,
         startedAt
@@ -1161,33 +1526,37 @@ async function handleApiRequest(request, env, ctx) {
       }, 200, corsHeaders);
     }
 
-    // Campaign state controls: pause / resume / cancel
+    // Campaign state controls: pause / resume / cancel (User Isolated)
     const ctrlMatch = path.match(/^\/api\/campaigns\/([^/]+)\/(pause|resume|cancel)$/);
     if (ctrlMatch && method === 'POST') {
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required.' }, 401, corsHeaders);
+      }
       const [, campaignId, action] = ctrlMatch;
-      const existing = await env.DB.prepare(`SELECT id, status FROM campaigns WHERE id = ?`).bind(campaignId).first();
-      if (!existing) {
+      const existing = await env.DB.prepare(`SELECT id, user_id, status FROM campaigns WHERE id = ?`).bind(campaignId).first();
+      if (!existing || existing.user_id !== userId) {
         return jsonResponse({ success: false, message: 'Active campaign not found' }, 404, corsHeaders);
       }
 
       if (action === 'pause') {
-        await env.DB.prepare(`UPDATE campaigns SET status = 'paused', processing_until = 0 WHERE id = ?`).bind(campaignId).run();
+        await env.DB.prepare(`UPDATE campaigns SET status = 'paused', processing_until = 0 WHERE id = ? AND user_id = ?`).bind(campaignId, userId).run();
         return jsonResponse({ success: true, message: 'Campaign paused' }, 200, corsHeaders);
       }
       if (action === 'resume') {
-        await env.DB.prepare(`UPDATE campaigns SET status = 'running' WHERE id = ?`).bind(campaignId).run();
+        await env.DB.prepare(`UPDATE campaigns SET status = 'running' WHERE id = ? AND user_id = ?`).bind(campaignId, userId).run();
         ctx.waitUntil(processCampaignChunk(campaignId, env, 8));
         return jsonResponse({ success: true, message: 'Campaign resumed' }, 200, corsHeaders);
       }
       await env.DB.prepare(
-        `UPDATE campaigns SET status = 'cancelled', completed_at = ?, processing_until = 0 WHERE id = ?`
-      ).bind(new Date().toISOString(), campaignId).run();
+        `UPDATE campaigns SET status = 'cancelled', completed_at = ?, app_password = '', processing_until = 0 WHERE id = ? AND user_id = ?`
+      ).bind(new Date().toISOString(), campaignId, userId).run();
       return jsonResponse({ success: true, message: 'Campaign cancelled' }, 200, corsHeaders);
     }
 
     // GET /api/campaigns
     if (path === '/api/campaigns' && method === 'GET') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required.', campaigns: [] }, 401, corsHeaders);
       }
@@ -1199,24 +1568,26 @@ async function handleApiRequest(request, env, ctx) {
       return jsonResponse({ success: true, campaigns: (results || []).map(mapCampaignRow) }, 200, corsHeaders);
     }
 
-    // GET /api/campaigns/:id
+    // GET /api/campaigns/:id (Strictly Authenticated & Owner-Isolated)
     const singleCampMatch = path.match(/^\/api\/campaigns\/([^/]+)$/);
     if (singleCampMatch && method === 'GET') {
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required.' }, 401, corsHeaders);
+      }
       const campaignId = singleCampMatch[1];
-      const { userId } = getAuthUser(request);
-      const campaignRow = await env.DB.prepare(`SELECT * FROM campaigns WHERE id = ?`).bind(campaignId).first();
-      if (!campaignRow || (userId && campaignRow.user_id !== userId)) {
+      const campaignRow = await env.DB.prepare(`SELECT * FROM campaigns WHERE id = ? AND user_id = ?`).bind(campaignId, userId).first();
+      if (!campaignRow) {
         return jsonResponse({ success: false, message: 'Campaign not found' }, 404, corsHeaders);
       }
 
-      // If running and no Worker chunk holds the lease, advance next batch during live polling
       if (campaignRow.status === 'running' && campaignRow.next_index < campaignRow.total_recipients && campaignRow.processing_until < Date.now()) {
         ctx.waitUntil(processCampaignChunk(campaignId, env, 8));
       }
 
       const { results: logRows } = await env.DB.prepare(
-        `SELECT * FROM emails WHERE campaign_id = ? ORDER BY row_number DESC LIMIT 200`
-      ).bind(campaignId).all();
+        `SELECT * FROM emails WHERE campaign_id = ? AND user_id = ? ORDER BY row_number DESC LIMIT 200`
+      ).bind(campaignId, userId).all();
 
       return jsonResponse({
         success: true,
@@ -1227,7 +1598,7 @@ async function handleApiRequest(request, env, ctx) {
 
     // GET /api/history
     if (path === '/api/history' && method === 'GET') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({ success: false, message: 'Authentication required.', emails: [] }, 401, corsHeaders);
       }
@@ -1259,9 +1630,44 @@ async function handleApiRequest(request, env, ctx) {
       return jsonResponse({ success: true, emails: (results || []).map(mapEmailRow) }, 200, corsHeaders);
     }
 
+    // GET /api/history/export.csv (Authenticated full history CSV export)
+    if (path === '/api/history/export.csv' && method === 'GET') {
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required.' }, 401, corsHeaders);
+      }
+
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM emails WHERE user_id = ? ORDER BY sent_at DESC LIMIT 2000`
+      ).bind(userId).all();
+
+      let csv = 'Recipient,Name,Subject,Status,SentAt,CampaignId,MessageId,Error\n';
+      for (const e of results || []) {
+        csv += [
+          escapeCsvCell(e.to_email || ''),
+          escapeCsvCell(e.recipient_name || ''),
+          escapeCsvCell(e.subject || ''),
+          escapeCsvCell(e.status || ''),
+          escapeCsvCell(e.sent_at || ''),
+          escapeCsvCell(e.campaign_id || ''),
+          escapeCsvCell(e.message_id || ''),
+          escapeCsvCell(e.error_message || '')
+        ].join(',') + '\n';
+      }
+
+      return new Response(csv, {
+        status: 200,
+        headers: securityHeaders({
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="smartsend-history-logs.csv"',
+          ...corsHeaders
+        })
+      });
+    }
+
     // GET /api/stats
     if (path === '/api/stats' && method === 'GET') {
-      const { userId } = getAuthUser(request);
+      const { userId } = await getAuthenticatedUser(request, env);
       if (!userId) {
         return jsonResponse({
           success: false,
@@ -1300,18 +1706,30 @@ async function handleApiRequest(request, env, ctx) {
       }, 200, corsHeaders);
     }
 
-    // GET /api/export/:campaignId.csv
+    // GET /api/export/:campaignId.csv (Authenticated + Owner-Isolated)
     const exportMatch = path.match(/^\/api\/export\/([^/]+)\.csv$/);
     if (exportMatch && method === 'GET') {
+      const { userId } = await getAuthenticatedUser(request, env);
+      if (!userId) {
+        return jsonResponse({ success: false, message: 'Authentication required.' }, 401, corsHeaders);
+      }
+
       const campaignId = exportMatch[1];
       const { results } = await env.DB.prepare(
-        `SELECT * FROM emails WHERE campaign_id = ? ORDER BY row_number ASC`
-      ).bind(campaignId).all();
+        `SELECT * FROM emails WHERE campaign_id = ? AND user_id = ? ORDER BY row_number ASC`
+      ).bind(campaignId, userId).all();
 
       let csv = 'Recipient,Name,Subject,Status,SentAt,MessageId,Error\n';
       for (const e of results || []) {
-        const errorMsg = (e.error_message || '').replace(/"/g, '""');
-        csv += `"${e.to_email || ''}","${e.recipient_name || ''}","${(e.subject || '').replace(/"/g, '""')}","${e.status}","${e.sent_at || ''}","${e.message_id || ''}","${errorMsg}"\n`;
+        csv += [
+          escapeCsvCell(e.to_email || ''),
+          escapeCsvCell(e.recipient_name || ''),
+          escapeCsvCell(e.subject || ''),
+          escapeCsvCell(e.status || ''),
+          escapeCsvCell(e.sent_at || ''),
+          escapeCsvCell(e.message_id || ''),
+          escapeCsvCell(e.error_message || '')
+        ].join(',') + '\n';
       }
 
       return new Response(csv, {
@@ -1327,7 +1745,7 @@ async function handleApiRequest(request, env, ctx) {
     return jsonResponse({ success: false, message: 'API endpoint not found.' }, 404, corsHeaders);
   } catch (err) {
     console.error(JSON.stringify({ message: 'unhandled api error', path, error: err instanceof Error ? err.message : String(err) }));
-    return jsonResponse({ success: false, message: err instanceof Error ? err.message : 'Internal server error.' }, 500, corsHeaders);
+    return jsonResponse({ success: false, message: 'Internal server error.' }, 500, corsHeaders);
   }
 }
 
@@ -1339,7 +1757,25 @@ export default {
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      const csp = [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com",
+        "img-src 'self' data: https:",
+        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com",
+        "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'self'"
+      ].join('; ');
+      headers.set('Content-Security-Policy', csp);
+      for (const [k, v] of Object.entries(securityHeaders())) {
+        headers.set(k, v);
+      }
+      return new Response(assetRes.body, { status: assetRes.status, statusText: assetRes.statusText, headers });
     }
     return new Response('Static assets binding not configured.', { status: 500 });
   }

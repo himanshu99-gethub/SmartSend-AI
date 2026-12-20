@@ -2228,20 +2228,22 @@ Would you be open to a brief conversation this week?</textarea>
       fbFirestore = firebase.firestore();
       console.log('>>> [Firebase Client] Connected to send-mail-f73f9');
 
-      fbAuth.onAuthStateChanged((user) => {
-        if (user) {
-          currentUser = {
-            uid: user.uid,
-            email: user.email,
-            displayName: user.displayName || user.email.split('@')[0],
-            photoURL: user.photoURL || null
-          };
-          saveUserSession(currentUser);
-          apiFetch('/api/auth/google', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: user.email, displayName: currentUser.displayName, googleUid: user.uid })
-          }).catch(() => {});
+      fbAuth.onAuthStateChanged(async (user) => {
+        if (user && (!currentUser || !authToken || currentUser.uid !== user.uid)) {
+          try {
+            const idToken = await user.getIdToken();
+            const displayName = user.displayName || user.email.split('@')[0];
+            const { data } = await apiFetch('/api/auth/google', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken, displayName })
+            });
+            if (data.success && data.user) {
+              saveUserSession(data.user, data.token);
+            }
+          } catch (e) {
+            console.warn('Firebase session exchange note:', e.message);
+          }
         }
       });
     }
@@ -2258,13 +2260,17 @@ Would you be open to a brief conversation this week?</textarea>
   let connectedCredentials = null;
   let currentAttachment = null;
 
-  // User Authentication State (Firebase Auth)
+  // User Authentication State (Firebase Auth + Signed Session Token)
   let currentUser = null;
+  let authToken = null;
   let currentAuthTab = 'signin';
 
-  // Auth Header helper to guarantee user isolation across all backend APIs
+  // Auth Header helper to guarantee signed token & user isolation across all backend APIs
   function getAuthHeaders(extra = {}) {
     const headers = { ...extra };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
     if (currentUser && currentUser.uid) {
       headers['x-user-id'] = currentUser.uid;
       headers['x-user-email'] = currentUser.email || '';
@@ -2280,13 +2286,14 @@ Would you be open to a brief conversation this week?</textarea>
   }
 
   async function apiFetch(endpoint, options = {}) {
+    const fetchOpts = { credentials: 'include', ...options };
     let res;
     try {
-      res = await fetch(apiUrl(endpoint), options);
+      res = await fetch(apiUrl(endpoint), fetchOpts);
     } catch (netErr) {
       if (API_BASE === '') {
         try {
-          res = await fetch(`http://localhost:3000${endpoint}`, options);
+          res = await fetch(`http://localhost:3000${endpoint}`, fetchOpts);
           API_BASE = 'http://localhost:3000';
         } catch (fallbackErr) {
           throw new Error('Cannot reach backend server. Ensure "node server.js" is running on port 3000.');
@@ -2300,7 +2307,7 @@ Would you be open to a brief conversation this week?</textarea>
     // If served via static server (e.g., Live Server :5500), /api/* returns HTML 404/405 -> retry Express on :3000
     if (API_BASE === '' && !contentType.includes('application/json') && (res.status === 404 || res.status === 405)) {
       try {
-        const fallbackRes = await fetch(`http://localhost:3000${endpoint}`, options);
+        const fallbackRes = await fetch(`http://localhost:3000${endpoint}`, fetchOpts);
         res = fallbackRes;
         contentType = res.headers.get('content-type') || '';
         API_BASE = 'http://localhost:3000';
@@ -2314,6 +2321,11 @@ Would you be open to a brief conversation this week?</textarea>
     }
 
     const data = await res.json();
+    if (res.status === 401 && currentUser && !endpoint.startsWith('/api/auth/')) {
+      // Session expired or invalid signature; force re-auth
+      signOutUser();
+      throw new Error(data.message || 'Session expired. Please sign in again.');
+    }
     return { res, data };
   }
 
@@ -2431,23 +2443,28 @@ Would you be open to a brief conversation this week?</textarea>
         body: JSON.stringify(payload)
       });
       if (data.success && data.user) {
-        saveUserSession(data.user);
+        saveUserSession(data.user, data.token);
         closeAuthModal();
-        showToast(`Welcome, ${data.user.displayName}! Signed in to Firebase.`);
+        showToast(`Welcome, ${data.user.displayName}! Signed in securely.`);
       } else if (fbUser) {
-        const userObj = {
-          uid: fbUser.uid,
-          email: fbUser.email,
-          displayName: displayName || fbUser.displayName || fbUser.email.split('@')[0]
-        };
-        saveUserSession(userObj);
-        closeAuthModal();
-        showToast('Signed in via Firebase Auth.');
+        const idToken = await fbUser.getIdToken();
+        const { data: exchangeData } = await apiFetch('/api/auth/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken, displayName: displayName || fbUser.displayName })
+        });
+        if (exchangeData.success && exchangeData.user) {
+          saveUserSession(exchangeData.user, exchangeData.token);
+          closeAuthModal();
+          showToast('Signed in via Firebase Auth.');
+        } else {
+          showToast(exchangeData.message || 'Authentication failed.', true);
+        }
       } else {
         showToast(data.message || 'Authentication failed.', true);
       }
     } catch (err) {
-      showToast('Authentication network error.', true);
+      showToast(err.message || 'Authentication network error.', true);
     } finally {
       btn.disabled = false;
       btn.textContent = currentAuthTab === 'signup' ? 'Create Account' : 'Sign In to Terminal';
@@ -2455,59 +2472,48 @@ Would you be open to a brief conversation this week?</textarea>
   }
 
   async function loginWithGoogle() {
-    if (fbAuth) {
-      try {
-        const provider = new firebase.auth.GoogleAuthProvider();
-        const result = await fbAuth.signInWithPopup(provider);
-        if (result && result.user) {
-          const user = {
-            uid: result.user.uid,
-            email: result.user.email,
-            displayName: result.user.displayName || result.user.email.split('@')[0],
-            photoURL: result.user.photoURL
-          };
-          saveUserSession(user);
-          closeAuthModal();
-          showToast(`Signed in with Google: ${user.displayName}`);
-
-          apiFetch('/api/auth/google', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: user.email, displayName: user.displayName, googleUid: user.uid })
-          }).catch(() => {});
-          return;
-        }
-      } catch (err) {
-        console.warn('Google Popup note, falling back to direct sign-in:', err.message);
-      }
+    if (!fbAuth) {
+      showToast('Google Sign-In SDK unavailable. Please use Email & Password sign-in.', true);
+      return;
     }
 
-    const userEmail = prompt('Enter your Google email for sign-in:', 'aman.sharma@gmail.com');
-    if (!userEmail) return;
-
     try {
-      const { data } = await apiFetch('/api/auth/google', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: userEmail.trim(),
-          displayName: userEmail.split('@')[0],
-          googleUid: 'g_' + Math.random().toString(36).substring(2, 9)
-        })
-      });
-      if (data.success && data.user) {
-        saveUserSession(data.user);
-        closeAuthModal();
-        showToast(`Signed in with Google as ${data.user.displayName}`);
+      const provider = new firebase.auth.GoogleAuthProvider();
+      const result = await fbAuth.signInWithPopup(provider);
+      if (result && result.user) {
+        const idToken = await result.user.getIdToken();
+        const displayName = result.user.displayName || result.user.email.split('@')[0];
+        const { data } = await apiFetch('/api/auth/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken, displayName })
+        });
+        if (data.success && data.user) {
+          saveUserSession(data.user, data.token);
+          closeAuthModal();
+          showToast(`Signed in with Google: ${data.user.displayName}`);
+        } else {
+          showToast(data.message || 'Google session verification failed.', true);
+        }
       }
     } catch (err) {
-      showToast('Google sign-in error.', true);
+      showToast(err.message || 'Google sign-in popup was cancelled or blocked.', true);
     }
   }
 
-  function saveUserSession(user) {
+  function saveUserSession(user, token = null) {
     currentUser = user;
-    localStorage.setItem('smartsend_user', JSON.stringify(user));
+    if (token) authToken = token;
+    const rememberEl = document.getElementById('authRememberCheck');
+    const remember = rememberEl ? rememberEl.checked : true;
+    const storage = remember ? localStorage : sessionStorage;
+    const otherStorage = remember ? sessionStorage : localStorage;
+    otherStorage.removeItem('smartsend_user');
+    otherStorage.removeItem('smartsend_token');
+    storage.setItem('smartsend_user', JSON.stringify(user));
+    if (authToken) {
+      storage.setItem('smartsend_token', authToken);
+    }
     unlockAppForAuth();
     updateUserSessionUI();
     // Load isolated data for this authenticated account
@@ -2520,9 +2526,14 @@ Would you be open to a brief conversation this week?</textarea>
     if (fbAuth) {
       try { fbAuth.signOut(); } catch (e) {}
     }
+    apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     currentUser = null;
+    authToken = null;
     connectedCredentials = null;
     localStorage.removeItem('smartsend_user');
+    localStorage.removeItem('smartsend_token');
+    sessionStorage.removeItem('smartsend_user');
+    sessionStorage.removeItem('smartsend_token');
     updateUserSessionUI();
 
     // Reset credentials UI
@@ -3000,9 +3011,10 @@ Would you be open to a brief conversation this week?</textarea>
     chipsContainer.innerHTML = '';
 
     data.headers.forEach(h => {
-      emailSelect.innerHTML += `<option value="${h}" ${h === data.detectedEmailCol ? 'selected' : ''}>${h}</option>`;
-      nameSelect.innerHTML += `<option value="${h}" ${h === data.detectedNameCol ? 'selected' : ''}>${h}</option>`;
-      companySelect.innerHTML += `<option value="${h}" ${h === data.detectedCompanyCol ? 'selected' : ''}>${h}</option>`;
+      const safeH = escapeHtml(h);
+      emailSelect.innerHTML += `<option value="${safeH}" ${h === data.detectedEmailCol ? 'selected' : ''}>${safeH}</option>`;
+      nameSelect.innerHTML += `<option value="${safeH}" ${h === data.detectedNameCol ? 'selected' : ''}>${safeH}</option>`;
+      companySelect.innerHTML += `<option value="${safeH}" ${h === data.detectedCompanyCol ? 'selected' : ''}>${safeH}</option>`;
 
       // Add chip
       const chip = document.createElement('span');
@@ -3012,13 +3024,13 @@ Would you be open to a brief conversation this week?</textarea>
       chipsContainer.appendChild(chip);
     });
 
-    // Populate preview table
+    // Populate preview table (XSS-escaped)
     const thead = document.getElementById('mappingPreviewThead');
     const tbody = document.getElementById('mappingPreviewTbody');
-    thead.innerHTML = data.headers.map(h => `<th>${h}</th>`).join('');
+    thead.innerHTML = data.headers.map(h => `<th>${escapeHtml(h)}</th>`).join('');
 
     tbody.innerHTML = (data.sampleRows || []).slice(0, 5).map(row => {
-      return `<tr>${data.headers.map(h => `<td>${row[h] || ''}</td>`).join('')}</tr>`;
+      return `<tr>${data.headers.map(h => `<td>${escapeHtml(row[h] || '')}</td>`).join('')}</tr>`;
     }).join('');
   }
 
@@ -3063,7 +3075,7 @@ Would you be open to a brief conversation this week?</textarea>
     try {
       const { data } = await apiFetch('/api/campaigns/preview', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rows: uploadedData.allRows,
           emailCol,
@@ -3307,10 +3319,15 @@ Would you be open to a brief conversation this week?</textarea>
             <td class="tabular" style="color:var(--danger);">${c.counters.failed}</td>
             <td class="tabular" style="font-size:12px; color:var(--ink-muted);">${new Date(c.startedAt).toLocaleDateString()}</td>
             <td>
-              <button class="btn btn-outline btn-sm" onclick="viewCampaignProgress('${c.id}', '${escapeHtml(c.name)}')">Logs</button>
+              <button class="btn btn-outline btn-sm btn-view-campaign" data-campaign-id="${escapeHtml(c.id)}" data-campaign-name="${escapeHtml(c.name)}">Logs</button>
             </td>
           </tr>
         `).join('');
+        tbody.querySelectorAll('.btn-view-campaign').forEach(btn => {
+          btn.addEventListener('click', () => {
+            viewCampaignProgress(btn.dataset.campaignId, btn.dataset.campaignName);
+          });
+        });
       } else {
         tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:32px; color:var(--ink-muted);">No campaigns executed yet for your account. Click "Start Campaign" above.</td></tr>`;
       }
@@ -3375,22 +3392,53 @@ Would you be open to a brief conversation this week?</textarea>
     }
   }
 
-  function exportHistoryCSV() {
+  async function exportHistoryCSV() {
     if (!currentUser) return;
-    window.location.href = `/api/history?userId=${currentUser.uid}`;
+    try {
+      const res = await fetch(apiUrl('/api/history/export.csv'), {
+        credentials: 'include',
+        headers: getAuthHeaders()
+      });
+      if (!res.ok) {
+        showToast('Failed to export history CSV.', true);
+        return;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'smartsend-history-logs.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      showToast('Error exporting history CSV.', true);
+    }
   }
 
   // Initialize on load with strict authentication barrier
   window.addEventListener('DOMContentLoaded', () => {
-    // Check saved user session
-    const savedUser = localStorage.getItem('smartsend_user');
-    if (savedUser) {
+    // Check saved user session (sessionStorage preferred, localStorage when Remember Session checked)
+    const savedUser = sessionStorage.getItem('smartsend_user') || localStorage.getItem('smartsend_user');
+    const savedToken = sessionStorage.getItem('smartsend_token') || localStorage.getItem('smartsend_token');
+    if (savedUser && savedToken) {
       try {
         currentUser = JSON.parse(savedUser);
+        authToken = savedToken;
       } catch (e) {
         localStorage.removeItem('smartsend_user');
+        localStorage.removeItem('smartsend_token');
+        sessionStorage.removeItem('smartsend_user');
+        sessionStorage.removeItem('smartsend_token');
         currentUser = null;
+        authToken = null;
       }
+    } else {
+      localStorage.removeItem('smartsend_user');
+      sessionStorage.removeItem('smartsend_user');
+      currentUser = null;
+      authToken = null;
     }
 
     // Security Gate: If not logged in, enforce login and lock dashboard!

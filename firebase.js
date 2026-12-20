@@ -90,9 +90,30 @@ function writeLocalDB(data) {
   }
 }
 
-// Password hashing helper
+// Password hashing & constant-time verification (PBKDF2-SHA256 with random salt)
 function hashPassword(password) {
-  return crypto.createHash('sha256').update(password).digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('hex');
+  return `pbkdf2$100000$${salt}$${derived}`;
+}
+
+function verifyPasswordHash(password, storedHash) {
+  if (!storedHash) return { valid: false, needsUpgrade: false };
+  if (storedHash.startsWith('pbkdf2$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return { valid: false, needsUpgrade: false };
+    const iterations = parseInt(parts[1], 10) || 100000;
+    const salt = parts[2];
+    const expected = Buffer.from(parts[3], 'hex');
+    const derived = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256');
+    if (derived.length !== expected.length) return { valid: false, needsUpgrade: false };
+    return { valid: crypto.timingSafeEqual(derived, expected), needsUpgrade: false };
+  }
+  const legacy = crypto.createHash('sha256').update(password).digest();
+  const expected = Buffer.from(storedHash, 'hex');
+  if (legacy.length !== expected.length) return { valid: false, needsUpgrade: false };
+  const valid = crypto.timingSafeEqual(legacy, expected);
+  return { valid, needsUpgrade: valid };
 }
 
 // ==========================================
@@ -144,14 +165,17 @@ export async function authRegister({ email, password, displayName }) {
 export async function authLogin({ email, password }) {
   const db = readLocalDB();
   const normalizedEmail = email.trim().toLowerCase();
-  const hashed = hashPassword(password);
 
-  const user = db.users.find(u => u.email === normalizedEmail && u.passwordHash === hashed);
-  if (!user) {
+  const user = db.users.find(u => u.email === normalizedEmail);
+  const check = user ? verifyPasswordHash(password, user.passwordHash) : { valid: false, needsUpgrade: false };
+  if (!user || !check.valid) {
     throw new Error('Invalid email address or password.');
   }
 
   user.lastLoginAt = new Date().toISOString();
+  if (check.needsUpgrade) {
+    user.passwordHash = hashPassword(password);
+  }
   writeLocalDB(db);
 
   const { passwordHash, ...userClean } = user;

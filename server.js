@@ -3,6 +3,7 @@ import cors from 'cors';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import nodemailer from 'nodemailer';
 import dotenv from 'dotenv';
@@ -42,6 +43,14 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (!req.path.startsWith('/api/')) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    );
+  } else {
+    res.setHeader('Cache-Control', 'no-store');
+  }
   next();
 });
 
@@ -125,16 +134,18 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // POST /api/auth/register (Rate Limited)
 app.post('/api/auth/register', authLimiter, async (req, res) => {
-  const { email, password, displayName } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ success: false, message: 'Email and password are required.' });
+  const { email, password, displayName } = req.body || {};
+  if (!email || !password || !isValidEmail(email)) {
+    return res.status(400).json({ success: false, message: 'A valid email and password are required.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ success: false, message: 'Password must be at least 6 characters.' });
+  if (password.length < 6 || password.length > 128) {
+    return res.status(400).json({ success: false, message: 'Password must be between 6 and 128 characters.' });
   }
   try {
     const user = await authRegister({ email, password, displayName });
-    return res.json({ success: true, user, message: 'Account created successfully.' });
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+    return res.json({ success: true, user, token, message: 'Account created successfully.' });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
@@ -142,30 +153,46 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
 
 // POST /api/auth/login (Rate Limited)
 app.post('/api/auth/login', authLimiter, async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ success: false, message: 'Email and password are required.' });
   }
   try {
     const user = await authLogin({ email, password });
-    return res.json({ success: true, user, message: 'Signed in successfully.' });
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+    return res.json({ success: true, user, token, message: 'Signed in successfully.' });
   } catch (err) {
     return res.status(401).json({ success: false, message: err.message });
   }
 });
 
-// POST /api/auth/google
+// POST /api/auth/google (Verifies Firebase ID Token cryptographically)
 app.post('/api/auth/google', authLimiter, async (req, res) => {
-  const { email, displayName, googleUid } = req.body;
-  if (!email) {
-    return res.status(400).json({ success: false, message: 'Email is required for Google Sign-in.' });
+  const { idToken, displayName } = req.body || {};
+  const projectId = process.env.FIREBASE_PROJECT_ID || 'send-mail-f73f9';
+  const verifiedFb = await verifyFirebaseIdToken(idToken, projectId);
+  if (!verifiedFb || !verifiedFb.email) {
+    return res.status(401).json({ success: false, message: 'Valid Firebase authentication token is required.' });
   }
   try {
-    const user = await authGoogleLogin({ email, displayName, googleUid });
-    return res.json({ success: true, user, message: 'Signed in with Google.' });
+    const user = await authGoogleLogin({
+      email: verifiedFb.email,
+      displayName: displayName || verifiedFb.displayName,
+      googleUid: verifiedFb.uid
+    });
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+    return res.json({ success: true, user, token, message: 'Signed in with Google.' });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(500).json({ success: false, message: 'Google sign-in failed.' });
   }
+});
+
+// POST /api/auth/logout
+app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie('smartsend_session', { path: '/' });
+  return res.json({ success: true, message: 'Signed out.' });
 });
 
 // GET /api/auth/demo (Disabled in production for security)
@@ -186,6 +213,7 @@ app.delete('/api/auth/account', (req, res) => {
   db.campaigns = (db.campaigns || []).filter(c => c.userId !== userId);
   db.emails = (db.emails || []).filter(e => e.userId !== userId);
   writeDB(db);
+  res.clearCookie('smartsend_session', { path: '/' });
 
   return res.json({ success: true, message: 'Your account data, credentials, and campaigns have been permanently deleted.' });
 });
@@ -285,26 +313,208 @@ function sanitizeText(val) {
   return str;
 }
 
-// Helper: get authenticated user from request headers or query
+function escapeCsvCell(val) {
+  return `"${sanitizeText(val).replace(/"/g, '""')}"`;
+}
+
+// Helper: SSRF guard for SMTP hostnames
+function isSafeSmtpHost(host) {
+  if (!host || typeof host !== 'string') return false;
+  const h = host.trim().toLowerCase();
+  if (!h || h.length > 253) return false;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.localhost')) {
+    return false;
+  }
+  if (h.includes(':') || h.startsWith('[')) return false;
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.some(n => Number.isNaN(n) || n > 255)) return false;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a >= 224) return false;
+  }
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(h) || !!ipv4Match;
+}
+
+// Local cryptographic key management (never hardcoded; gitignored in data/)
+const KEYS_FILE = path.join(DATA_DIR, '.keys.json');
+function getLocalKeys() {
+  if (process.env.SESSION_SECRET && process.env.ENCRYPTION_KEY) {
+    return { sessionSecret: process.env.SESSION_SECRET, encryptionKey: process.env.ENCRYPTION_KEY };
+  }
+  try {
+    if (fs.existsSync(KEYS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
+      if (parsed.sessionSecret && parsed.encryptionKey) return parsed;
+    }
+  } catch {}
+  const keys = {
+    sessionSecret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+    encryptionKey: process.env.ENCRYPTION_KEY || crypto.randomBytes(32).toString('hex')
+  };
+  try { fs.writeFileSync(KEYS_FILE, JSON.stringify(keys, null, 2)); } catch {}
+  return keys;
+}
+
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+let cachedFbJwks = { keys: null, fetchedAt: 0 };
+
+function encryptSecret(plaintext) {
+  if (!plaintext) return '';
+  const { encryptionKey } = getLocalKeys();
+  const key = crypto.createHash('sha256').update(encryptionKey).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${Buffer.concat([encrypted, tag]).toString('hex')}`;
+}
+
+function decryptSecret(value) {
+  if (!value) return '';
+  if (!value.startsWith('enc:v1:')) return value;
+  const parts = value.split(':');
+  if (parts.length !== 4) return '';
+  const { encryptionKey } = getLocalKeys();
+  const key = crypto.createHash('sha256').update(encryptionKey).digest();
+  const iv = Buffer.from(parts[2], 'hex');
+  const raw = Buffer.from(parts[3], 'hex');
+  const encrypted = raw.subarray(0, raw.length - 16);
+  const tag = raw.subarray(raw.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+}
+
+function issueSessionToken(user) {
+  const { sessionSecret } = getLocalKeys();
+  const now = Date.now();
+  const payload = Buffer.from(JSON.stringify({ uid: user.uid, email: user.email, iat: now, exp: now + SESSION_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const { sessionSecret } = getLocalKeys();
+  const expectedSig = crypto.createHmac('sha256', sessionSecret).update(payload).digest();
+  const actualSig = Buffer.from(sig, 'base64url');
+  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    return null;
+  }
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data?.uid || !data?.exp || data.exp < Date.now()) return null;
+    return { userId: data.uid, userEmail: data.email || '' };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(idToken, projectId) {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const segments = idToken.split('.');
+  if (segments.length !== 3) return null;
+  try {
+    const header = JSON.parse(Buffer.from(segments[0], 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'));
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      header.alg !== 'RS256' ||
+      !header.kid ||
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      !payload.sub ||
+      !payload.exp ||
+      payload.exp < nowSec
+    ) {
+      return null;
+    }
+    if (!cachedFbJwks.keys || Date.now() - cachedFbJwks.fetchedAt > 3600000) {
+      const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
+      const data = await res.json();
+      if (Array.isArray(data.keys)) {
+        cachedFbJwks = { keys: data.keys, fetchedAt: Date.now() };
+      }
+    }
+    const jwk = (cachedFbJwks.keys || []).find(k => k.kid === header.kid);
+    if (!jwk) return null;
+    const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const verified = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${segments[0]}.${segments[1]}`),
+      publicKey,
+      Buffer.from(segments[2], 'base64url')
+    );
+    if (!verified) return null;
+    return { uid: payload.sub, email: payload.email || '', displayName: payload.name || '' };
+  } catch {
+    return null;
+  }
+}
+
+function getCookie(req, name) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(v.join('='));
+  }
+  return null;
+}
+
+function setSessionCookie(res, token, req) {
+  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.cookie('smartsend_session', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: !!isSecure,
+    maxAge: SESSION_TTL_MS,
+    path: '/'
+  });
+}
+
+// Helper: get authenticated user strictly from verified session token or HttpOnly cookie
 function getAuthUser(req) {
-  const userId = req.headers['x-user-id'] || req.query.userId || req.body?.userId || null;
-  const userEmail = req.headers['x-user-email'] || req.query.userEmail || req.body?.userEmail || null;
-  return { userId, userEmail };
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const cookieToken = getCookie(req, 'smartsend_session');
+  const token = bearer || cookieToken;
+  if (!token) return { userId: null, userEmail: null };
+  const verified = verifySessionToken(token);
+  return verified || { userId: null, userEmail: null };
 }
 
 // ==========================================
 // 1. Credentials Endpoints
 // ==========================================
 
-// POST /api/credentials/test (Rate Limited)
+// POST /api/credentials/test (Authenticated + Rate Limited + SSRF Protected)
 app.post('/api/credentials/test', authLimiter, async (req, res) => {
-  const { senderEmail, appPassword, smtpHost, smtpPort, secure } = req.body;
-  if (!senderEmail || !appPassword) {
-    return res.status(400).json({ success: false, message: 'Sender Email and App Password are required.' });
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required to test SMTP credentials.' });
+  }
+  const { senderEmail, appPassword, smtpHost, smtpPort, secure } = req.body || {};
+  if (!senderEmail || !appPassword || !isValidEmail(senderEmail)) {
+    return res.status(400).json({ success: false, message: 'Valid Sender Email and App Password are required.' });
   }
 
-  const host = smtpHost || 'smtp.gmail.com';
+  const host = (smtpHost || 'smtp.gmail.com').trim();
+  if (!isSafeSmtpHost(host)) {
+    return res.status(400).json({ success: false, message: 'Invalid or restricted SMTP host address.' });
+  }
   const port = parseInt(smtpPort, 10) || 587;
+  if (port < 1 || port > 65535) {
+    return res.status(400).json({ success: false, message: 'SMTP Port must be between 1 and 65535.' });
+  }
   const isSecure = secure === true || port === 465;
 
   try {
@@ -358,6 +568,11 @@ app.post('/api/credentials', (req, res) => {
     return res.status(400).json({ success: false, message: 'SMTP Port must be between 1 and 65535.' });
   }
 
+  const host = (smtpHost || 'smtp.gmail.com').trim();
+  if (!isSafeSmtpHost(host)) {
+    return res.status(400).json({ success: false, message: 'Invalid or restricted SMTP host address.' });
+  }
+
   const db = readDB();
   if (!Array.isArray(db.credentials)) {
     db.credentials = [];
@@ -377,17 +592,19 @@ app.post('/api/credentials', (req, res) => {
     ? db.credentials[existingIdx].id
     : 'cred_' + Date.now();
 
+  const encryptedPass = cleanPass ? encryptSecret(cleanPass) : db.credentials[existingIdx].appPassword;
+
   const newCred = {
     id: credId,
     userId,
     userEmail: userEmail || normalizedSender,
     senderEmail: normalizedSender,
-    smtpHost: (smtpHost || 'smtp.gmail.com').trim(),
+    smtpHost: host,
     smtpPort: parsedPort,
     secure: secure === true || parsedPort === 465,
     verified: true,
     mode: mode === 'session' ? 'session' : 'saved',
-    appPassword: cleanPass || (existingIdx >= 0 ? db.credentials[existingIdx].appPassword : ''),
+    appPassword: encryptedPass,
     updatedAt: new Date().toISOString()
   };
 
@@ -845,9 +1062,13 @@ function generateAIEmailDraft(prompt, subjectTemplate, tone, row, nameCol, compa
   return { subject, body };
 }
 
-// POST /api/campaigns/preview
+// POST /api/campaigns/preview (Authenticated)
 app.post('/api/campaigns/preview', (req, res) => {
-  const { prompt, subjectTemplate, tone, rows, nameCol, companyCol, sampleCount = 3 } = req.body;
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required for campaign preview.' });
+  }
+  const { prompt, subjectTemplate, tone, rows, nameCol, companyCol, sampleCount = 3 } = req.body || {};
   if (!rows || !rows.length) {
     return res.status(400).json({ success: false, message: 'No rows provided for preview.' });
   }
@@ -902,13 +1123,13 @@ app.post('/api/campaigns/send', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Sender Email is required.' });
   }
 
-  // Look up appPassword if not passed directly in payload
-  let effectivePassword = appPassword ? appPassword.replace(/\s+/g, '') : '';
+  // Look up encrypted appPassword if not passed directly in payload
+  let effectivePassword = appPassword ? String(appPassword).replace(/\s+/g, '') : '';
   const db = readDB();
   if (!effectivePassword) {
     const userCred = (db.credentials || []).find(c => c.userId === userId && c.senderEmail.toLowerCase() === senderEmail.trim().toLowerCase());
     if (userCred && userCred.appPassword) {
-      effectivePassword = userCred.appPassword;
+      effectivePassword = decryptSecret(userCred.appPassword);
     }
   }
 
@@ -919,7 +1140,17 @@ app.post('/api/campaigns/send', async (req, res) => {
     });
   }
 
-  if (!rows || !rows.length) {
+  const host = (smtpHost || 'smtp.gmail.com').trim();
+  if (!isSafeSmtpHost(host)) {
+    return res.status(400).json({ success: false, message: 'Invalid or restricted SMTP host address.' });
+  }
+  const port = parseInt(smtpPort, 10) || 587;
+  if (port < 1 || port > 65535) {
+    return res.status(400).json({ success: false, message: 'SMTP Port must be between 1 and 65535.' });
+  }
+  const isSecure = secure === true || port === 465;
+
+  if (!Array.isArray(rows) || !rows.length) {
     return res.status(400).json({ success: false, message: 'No recipient rows to send.' });
   }
   if (!emailCol) {
@@ -930,14 +1161,23 @@ app.post('/api/campaigns/send', async (req, res) => {
   }
 
   const campaignId = 'camp_' + Date.now();
-  const host = smtpHost || 'smtp.gmail.com';
-  const port = parseInt(smtpPort, 10) || 587;
-  const isSecure = secure === true || port === 465;
 
   // Filter valid rows
-  const targetRows = rows.filter(r => r[emailCol] && isValidEmail(String(r[emailCol]).trim()));
+  const targetRows = rows.filter(r => r && r[emailCol] && isValidEmail(String(r[emailCol]).trim()));
   if (!targetRows.length) {
     return res.status(400).json({ success: false, message: 'No valid recipient email addresses found in the selection.' });
+  }
+
+  // Enforce daily quota server-side (AUDIT.md 3.5)
+  const today = new Date().toISOString().slice(0, 10);
+  const userUsageKey = `${today}_${userId}`;
+  const sentToday = (db.usage && db.usage[userUsageKey]?.sent) || 0;
+  const dailyRemaining = Math.max(0, 450 - sentToday);
+  if (sentToday >= 450 || targetRows.length > dailyRemaining) {
+    return res.status(429).json({
+      success: false,
+      message: `Daily quota limit exceeded (450/day). Remaining today: ${dailyRemaining} emails.`
+    });
   }
 
   const campaignRecord = {
@@ -1172,10 +1412,14 @@ function updateCampaignStatus(campaignId, status) {
   }
 }
 
-// POST /api/campaigns/:id/pause
+// POST /api/campaigns/:id/pause (Authenticated + Owner Isolated)
 app.post('/api/campaigns/:id/pause', (req, res) => {
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
   const ctrl = activeCampaigns.get(req.params.id);
-  if (ctrl) {
+  if (ctrl && ctrl.userId === userId) {
     ctrl.isPaused = true;
     ctrl.status = 'paused';
     updateCampaignStatus(req.params.id, 'paused');
@@ -1184,10 +1428,14 @@ app.post('/api/campaigns/:id/pause', (req, res) => {
   res.status(404).json({ success: false, message: 'Active campaign not found' });
 });
 
-// POST /api/campaigns/:id/resume
+// POST /api/campaigns/:id/resume (Authenticated + Owner Isolated)
 app.post('/api/campaigns/:id/resume', (req, res) => {
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
   const ctrl = activeCampaigns.get(req.params.id);
-  if (ctrl) {
+  if (ctrl && ctrl.userId === userId) {
     ctrl.isPaused = false;
     ctrl.status = 'running';
     updateCampaignStatus(req.params.id, 'running');
@@ -1196,10 +1444,14 @@ app.post('/api/campaigns/:id/resume', (req, res) => {
   res.status(404).json({ success: false, message: 'Active campaign not found' });
 });
 
-// POST /api/campaigns/:id/cancel
+// POST /api/campaigns/:id/cancel (Authenticated + Owner Isolated)
 app.post('/api/campaigns/:id/cancel', (req, res) => {
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
   const ctrl = activeCampaigns.get(req.params.id);
-  if (ctrl) {
+  if (ctrl && ctrl.userId === userId) {
     ctrl.isCancelled = true;
     ctrl.status = 'cancelled';
     updateCampaignStatus(req.params.id, 'cancelled');
@@ -1219,15 +1471,18 @@ app.get('/api/campaigns', (req, res) => {
   res.json({ success: true, campaigns: list });
 });
 
-// GET /api/campaigns/:id (User Isolated)
+// GET /api/campaigns/:id (Strictly Authenticated & Owner Isolated)
 app.get('/api/campaigns/:id', (req, res) => {
   const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
   const db = readDB();
-  const campaign = db.campaigns.find(c => c.id === req.params.id && (c.userId === userId || !userId));
+  const campaign = db.campaigns.find(c => c.id === req.params.id && c.userId === userId);
   if (!campaign) {
     return res.status(404).json({ success: false, message: 'Campaign not found' });
   }
-  const logs = (db.emails || []).filter(e => e.campaignId === req.params.id);
+  const logs = (db.emails || []).filter(e => e.campaignId === req.params.id && e.userId === userId);
   res.json({ success: true, campaign, logs });
 });
 
@@ -1255,6 +1510,33 @@ app.get('/api/history', (req, res) => {
   }
 
   res.json({ success: true, emails: list });
+});
+
+// GET /api/history/export.csv (Authenticated full history CSV export)
+app.get('/api/history/export.csv', (req, res) => {
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
+  const db = readDB();
+  const logs = (db.emails || []).filter(e => e.userId === userId);
+  let csv = 'Recipient,Name,Subject,Status,SentAt,CampaignId,MessageId,Error\n';
+  logs.forEach(e => {
+    csv += [
+      escapeCsvCell(e.to || ''),
+      escapeCsvCell(e.recipientName || ''),
+      escapeCsvCell(e.subject || ''),
+      escapeCsvCell(e.status || ''),
+      escapeCsvCell(e.sentAt || ''),
+      escapeCsvCell(e.campaignId || ''),
+      escapeCsvCell(e.messageId || ''),
+      escapeCsvCell(e.error ? e.error.message || '' : '')
+    ].join(',') + '\n';
+  });
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="smartsend-history-logs.csv"');
+  res.send(csv);
 });
 
 // GET /api/stats (User Isolated)
@@ -1290,17 +1572,28 @@ app.get('/api/stats', (req, res) => {
   });
 });
 
-// GET /api/export/:campaignId.csv
+// GET /api/export/:campaignId.csv (Authenticated + Owner Isolated)
 app.get('/api/export/:campaignId.csv', (req, res) => {
+  const { userId } = getAuthUser(req);
+  if (!userId) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
   const db = readDB();
-  const logs = db.emails.filter(e => e.campaignId === req.params.id);
+  const logs = (db.emails || []).filter(e => e.campaignId === req.params.campaignId && e.userId === userId);
   let csv = 'Recipient,Name,Subject,Status,SentAt,MessageId,Error\n';
   logs.forEach(e => {
-    const errorMsg = e.error ? (e.error.message || '').replace(/"/g, '""') : '';
-    csv += `"${e.to || ''}","${e.recipientName || ''}","${(e.subject || '').replace(/"/g, '""')}","${e.status}","${e.sentAt || ''}","${e.messageId || ''}","${errorMsg}"\n`;
+    csv += [
+      escapeCsvCell(e.to || ''),
+      escapeCsvCell(e.recipientName || ''),
+      escapeCsvCell(e.subject || ''),
+      escapeCsvCell(e.status || ''),
+      escapeCsvCell(e.sentAt || ''),
+      escapeCsvCell(e.messageId || ''),
+      escapeCsvCell(e.error ? e.error.message || '' : '')
+    ].join(',') + '\n';
   });
 
-  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="campaign-${req.params.campaignId}-logs.csv"`);
   res.send(csv);
 });
